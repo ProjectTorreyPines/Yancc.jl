@@ -22,6 +22,7 @@ include("trajectories.jl")
 include("operators.jl")
 include("solution.jl")
 include("solve_reference.jl")
+include("mdke.jl")
 include("gmres.jl")
 include("solve_tokamak.jl")
 include("batch/backend.jl")
@@ -39,5 +40,6 @@ export MaxwellSpeedGrid, UniformPitchAngleGrid
 export DKEOperator, DKESolution, solve_dke_reference, conductive_heat_flux
 export solve_dke_tokamak, solve_dke_tokamak!, TokamakPreconditioner, TokamakCache
 export solve_dke_tokamak_batch
+export MDKEOperator, MDKESolution, solve_mdke_reference, monoenergetic_coefficients
 
 end

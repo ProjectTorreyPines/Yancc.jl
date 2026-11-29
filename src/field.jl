@@ -122,3 +122,45 @@ flux_surface_average(field::Field, f::AbstractMatrix) = sum(f .* field.sqrtg) / 
 
 "Volume element `sqrtg dθ dζ` on the surface grid."
 volume_element(field::Field) = field.sqrtg .* field.wtheta .* field.wzeta'
+
+# Complex matrix taking samples on `n` equally spaced points of one period to the
+# trigonometric interpolant on `m` points (interpax.fft_interp1d: transform, pad or
+# truncate the shifted spectrum, transform back).
+function _fourier_resample_matrix(n::Integer, m::Integer)
+    n == m && return Matrix{ComplexF64}(I, n, n)
+    inverse = [cis(2π * k * j / n) / n for k in 0:(n-1), j in 0:(n-1)]
+    pad = (fld(m - n, 2), m - n - fld(m - n, 2))
+    isodd(n) && (pad = reverse(pad))
+    # spectrum in shifted order, zero padded or truncated at both ends
+    shifted = [mod(i - n ÷ 2, n) + 1 for i in 0:(n-1)]
+    first_kept = 1 + max(-pad[1], 0)
+    last_kept = n - max(-pad[2], 0)
+    S = zeros(ComplexF64, m, n)
+    for (row, i) in enumerate(first_kept:last_kept)
+        S[max(pad[1], 0)+row, shifted[i]] = 1
+    end
+    unshift = [mod(i + m ÷ 2, m) + 1 for i in 0:(m-1)]
+    forward = [cis(-2π * j * k / m) for j in 0:(m-1), k in 0:(m-1)]
+    return forward * S[unshift, :] * inverse
+end
+
+"Trigonometric interpolation of a doubly periodic `(ntheta, nzeta)` array to a new grid."
+function _fourier_resample(f::AbstractMatrix{<:Real}, ntheta::Integer, nzeta::Integer)
+    Mt = _fourier_resample_matrix(size(f, 1), ntheta)
+    Mz = _fourier_resample_matrix(size(f, 2), nzeta)
+    return real.(Mt * f * transpose(Mz))
+end
+
+"""
+    resample(field, ntheta, nzeta)
+
+The same field on a different angular grid, by trigonometric interpolation of each
+array (the derivatives of `|B|` are interpolated, not recomputed).
+"""
+function resample(field::Field, ntheta::Integer, nzeta::Integer)
+    ntheta == field.ntheta && nzeta == field.nzeta && return field
+    r(a) = _fourier_resample(a, ntheta, nzeta)
+    return Field(field.rho, r(field.B_sup_t), r(field.B_sup_z), r(field.B_sub_t), r(field.B_sub_z), r(field.Bmag),
+        r(field.sqrtg); Psi=field.Psi, iota=field.iota, R_major=field.R_major, a_minor=field.a_minor, NFP=field.NFP,
+        dBdt=r(field.dBdt), dBdz=r(field.dBdz), B0=field.B0)
+end

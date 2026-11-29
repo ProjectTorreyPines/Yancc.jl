@@ -31,3 +31,9 @@ function golden_field(d, prefix="field_"; derivatives=true)
     return Field(g("rho"), g("B_sup_t"), g("B_sup_z"), g("B_sub_t"), g("B_sub_z"), g("Bmag"), g("sqrtg");
         Psi=g("Psi"), iota=g("iota"), R_major=g("R_major"), a_minor=g("a_minor"), NFP=Int(g("NFP")), B0=g("B0"), kw...)
 end
+
+"State array `f[α, θ, ζ]` from a flat monoenergetic vector in the Python layout (pitch, theta, zeta)."
+pystate3(v::AbstractVector, dims) = permutedims(reshape(v, dims[3], dims[2], dims[1]), (3, 2, 1))
+
+"Line blocks `(n, n, nlines)` from the Python `(nlines, n, n)` array."
+pyblocks(b::AbstractArray{<:Any,3}) = permutedims(b, (2, 3, 1))

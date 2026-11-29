@@ -417,9 +417,76 @@ def sfincs_dshape():
             d[f"ir{ir}_{k}"] = v
     save("sfincs_dshape", d)
 
+# ------------------------------------------------------------- monoenergetic (MDKE)
+def mdke_case(field, na, erhohat, nuhat, p1="4d", p2=4):
+    from yancc._collisions import MDKEPitchAngleScattering
+    from yancc._misc import mdke_rhs
+    from yancc._trajectories import MDKE, MDKEPitch, MDKETheta, MDKEZeta
+    from yancc.solution import MDKESolution
+
+    pg = UniformPitchAngleGrid(na)
+    n = na * field.ntheta * field.nzeta
+    x = jnp.asarray(test_vector(n))
+    d = field_data(field)
+    d["params"] = A([na, erhohat, nuhat, p2])
+    for name, cls in (("opa", MDKEPitch), ("opt", MDKETheta), ("opz", MDKEZeta)):
+        d[name + "_x"] = A(cls(field, pg, erhohat, p1, p2).mv(x))
+    d["opp_x"] = A(MDKEPitchAngleScattering(field, pg, nuhat, p1, p2).mv(x))
+    d["A0_x"] = A(MDKE(field, pg, erhohat, nuhat, p1, p2, gauge=False).mv(x))
+    Aop = MDKE(field, pg, erhohat, nuhat, p1, p2, gauge=True)
+    d["A_x"] = A(Aop.mv(x))
+    d["diagonal"] = A(Aop.diagonal())
+    d["abs_row_sum"] = A(Aop.abs_row_sum())
+    # line blocks, lines ordered with the first remaining Julia axis fastest
+    for axis, axorder in (("a", "zta"), ("t", "zat"), ("z", "taz")):
+        d["blocks_" + axis] = A(Aop.block_diagonal("dense", None, axorder))
+    rhs = mdke_rhs(field, pg)
+    d["rhs"] = A(rhs)
+    Amat = np.asarray(jax.jacfwd(Aop.mv)(jnp.zeros(n)))
+    f1 = np.linalg.solve(Amat, np.asarray(rhs[:, 0]))
+    f2 = np.linalg.solve(Amat, np.asarray(rhs[:, 2]))
+    print(f"   mdke dense solve N={n}: cond={np.linalg.cond(Amat):.2e}")
+    sol = MDKESolution(jnp.array([f1, f1, f2]), rhs.T, field, pg, nuhat, erhohat)
+    d["f1"], d["f2"] = A(f1), A(f2)
+    d["Dij"] = A(sol.get("Dij"))
+    d["Dij_DKES"] = A(sol.get("Dij_DKES"))
+    return d
+
+
+def mdke():
+    field = stellarator_field(nt=5, nz=7)
+    # E x B speed about a third of the streaming speed
+    erhohat = 0.3 * float(
+        np.max(np.abs(field.B_sup_t / field.Bmag))
+        / np.max(np.abs(field.B_sub_z / field.B2mag_fsa / field.sqrtg))
+    )
+    print("mdke")
+    save("mdke", mdke_case(field, 9, 0.0, 1e-2))
+    save("mdke_er", mdke_case(field, 9, erhohat, 1e-3))
+    save("mdke_2d", mdke_case(field, 9, erhohat, 1e-1, p1="2d", p2=2))
+    save("mdke_tok", mdke_case(circular_tokamak_field(9, 0.2), 11, 0.0, 1e-2))
+
+
+def resample():
+    keys = ["B_sup_t", "B_sup_z", "B_sub_t", "B_sub_z", "sqrtg", "Bmag", "dBdt", "dBdz"]
+    f0 = stellarator_field(nt=5, nz=7)
+    d = field_data(f0)
+    for nt, nz in ((6, 8), (9, 13), (5, 5), (4, 6), (5, 7)):
+        f1 = f0.resample(nt, nz)
+        for k in keys + ["bdotgradB", "BxgradrhodotgradB", "Bmag_fsa", "B2mag_fsa"]:
+            d[f"r{nt}x{nz}_{k}"] = A(getattr(f1, k))
+    # from an even grid
+    fe = f0.resample(6, 8)
+    for nt, nz in ((5, 7), (4, 4), (9, 12), (3, 5)):
+        f1 = fe.resample(nt, nz)
+        for k in keys:
+            d[f"e{nt}x{nz}_{k}"] = A(getattr(f1, k))
+    save("resample", d)
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
-    for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape):
+    for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
+                 mdke, resample):
         if not ONLY or case.__name__ in ONLY:
             case()
