@@ -640,10 +640,69 @@ def monkes_w7x():
     d["python"] = A(out)
     save("monkes_w7x", d)
 
+def multigrid_dke():
+    """Pieces of the DKE preconditioner and the iterative solve. Vectors are stored at
+    every 7th entry of the Python layout to keep the file small."""
+    from yancc._linalg import InverseBorderedOperator
+    from yancc._preconditioner import DKEPreconditioner
+    from yancc.solve import _dke_entropy_weights, solve_dke
+
+    sub = lambda v: A(v)[::7]
+    mk = lambda s, T0: GlobalMaxwellian(
+        s, lambda x: T0 * (1 - x**2), lambda x: 5e19 * (1 - x**4)
+    ).localize(0.5)
+    cases = {
+        "a": (stellarator_field(nt=5, nz=7), [mk(Hydrogen, 6.60e4), mk(Electron, 2.00e4)], 3, 27, 2.0e3, 750),
+        "c": (circular_tokamak_field(9, 0.2), [mk(Deuterium, 3.0e3), mk(Electron, 2.5e3)], 3, 27, 300.0, 150),
+    }
+    d = {}
+    for tag, (field, sp, nx, na, Erho, cN) in cases.items():
+        sg, pg = MaxwellSpeedGrid(nx), UniformPitchAngleGrid(na)
+        pot = RosenbluthPotentials(sg, sp, nL=8)
+        d.update({tag + "_" + k: v for k, v in field_data(field).items()})
+        d.update(species_data(sp, tag + "_"))
+        d[tag + "_params"] = A([nx, na, Erho, cN])
+        M = DKEPreconditioner(field, pg, sg, sp, Erho, None, pot, coarse_N=cN)
+        res = [(o.pitchgrid.nalpha, o.field.ntheta, o.field.nzeta) for o in M.operators]
+        print(f"   dke multigrid {tag} levels", res)
+        d[tag + "_levels"] = A(res)
+        fine = M.operators[-1]
+        n = fine.in_size()
+        x = jnp.asarray(test_vector(n))
+        d[tag + "_diagonal"] = sub(fine.diagonal())
+        d[tag + "_level_mv"] = sub(fine.mv(x))
+        d[tag + "_floor"] = sub(fine._rounding_scale())
+        for S in M.smoothers[-1]:
+            name = S.axorder if S.axorder in ("plane", "l01t", "l01z") else S.axorder[-1]
+            d[f"{tag}_smooth_{name}"] = sub(S.mv(x))
+        n0 = M.operators[0].in_size()
+        d[tag + "_coarse"] = sub(M.coarse_opinv.mv(jnp.asarray(test_vector(n0))))
+        d[tag + "_coarse_refine"] = np.asarray(bool(M.coarse_opinv._needs_refine))
+        d[tag + "_cycle"] = sub(M.mv(x))
+        B = DKESources(field, pg, sg, sp)
+        C = DKEConstraint(field, pg, sg, sp, True)
+        Mb = InverseBorderedOperator(M, B, C)
+        x2 = jnp.asarray(test_vector(2 * len(sp))) * 1e-3
+        y1, y2 = Mb.mv((x, x2))
+        d[tag + "_bordered_f"], d[tag + "_bordered_s"] = sub(y1), A(y2)
+        w1, w2 = _dke_entropy_weights(sp, sg, pg, field)
+        d[tag + "_weights"] = A(w2)
+        for fc in (False, True):
+            sol, info = solve_dke(
+                field, pg, sg, sp, Erho, 0.05, multigrid_options=dict(coarse_N=cN),
+                rtol=1e-8, fluid_correction=fc,
+            )
+            key = tag + ("_fluid" if fc else "_solve")
+            print(f"   solve_dke {key}: nmv={int(info['nmv'])} res={float(info['res']):.1e}")
+            d[key + "_info"] = A([info["nmv"], info["res"]])
+            for o in OUTPUTS:
+                d[key + "_" + KEY[o]] = A(sol.get(o))
+    save("multigrid_dke", d)
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
     for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
-                 mdke, resample, krylov, multigrid_mdke, monkes_w7x):
+                 mdke, resample, krylov, multigrid_mdke, monkes_w7x, multigrid_dke):
         if not ONLY or case.__name__ in ONLY:
             case()

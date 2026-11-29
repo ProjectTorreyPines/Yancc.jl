@@ -57,7 +57,7 @@ function mdke_preconditioner(field::Field, pitchgrid::UniformPitchAngleGrid, erh
         transfer = k == 1 ? nothing : Prolongation(fields[k-1], fields[k], grids[k-1], grids[k])
         push!(levels, MultigridLevel(op, smoothers, transfer, dims))
     end
-    coarse = lu!(dense_matrix(levels[1].op))
+    coarse = DenseLUInverse(dense_matrix(levels[1].op); refine=false)
     return Multigrid(levels, coarse; cycle_index, v1, v2, coarse_weight)
 end
 

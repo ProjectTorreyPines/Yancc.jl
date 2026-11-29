@@ -37,3 +37,6 @@ pystate3(v::AbstractVector, dims) = permutedims(reshape(v, dims[3], dims[2], dim
 
 "Line blocks `(n, n, nlines)` from the Python `(nlines, n, n)` array."
 pyblocks(b::AbstractArray{<:Any,3}) = permutedims(b, (2, 3, 1))
+
+"Every 7th entry of a state in the Python layout, as stored by generate.py for large vectors."
+pysub(x::AbstractArray{<:Any,5}) = vec(permutedims(x, (3, 2, 1, 4, 5)))[1:7:end]

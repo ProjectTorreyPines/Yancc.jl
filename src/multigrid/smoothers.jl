@@ -158,3 +158,143 @@ function smooth!(dx::AbstractVector, S::FrozenPlaneSmoother, r::AbstractVector)
     reshape(dx, S.dims) .= S.weight .* real.(y)
     return dx
 end
+
+"Relaxation weight of the line smoothers of the full drift kinetic operator."
+function dke_smoothing_weight(p1::AbstractString, axis::Symbol)
+    p1 == "2d" && return axis in (:t, :z) ? 0.7 : 0.6
+    p1 == "4d" && return 0.6
+    return 0.01
+end
+
+# Largest eigenvalue allowed for the point Jacobi iteration matrix of the collision
+# coupling across speed in the l = 0, 1 line smoothers (stable up to 2).
+const L01_COLLISION_JACOBI_CAP = 2.0
+
+# largest eigenvalue of a matrix with real spectrum, by power iteration
+function _power_lambda_max(J::AbstractMatrix; iters::Integer=100)
+    n = size(J, 1)
+    v = [(-1.0)^(i - 1) * (1 + (i - 1) / n) for i in 1:n]
+    v ./= norm(v)
+    for _ in 1:iters
+        w = J * v
+        v = w ./ norm(w)
+    end
+    return dot(v, J * v)
+end
+
+"""
+    L01LineSmoother(op, line; weight=1)
+
+Line smoother along `line` (`:t` or `:z`) on the subspace of the first two Legendre
+polynomials in pitch: for each species, speed and node of the other angle, the
+operator restricted to one angle line and projected onto `P_0`, `P_1` is a `2n × 2n`
+block, which is inverted. It corrects the density-like and flow-like parts of the
+error, which the other smoothers leave almost untouched at low collisionality.
+"""
+struct L01LineSmoother
+    dims::NTuple{5,Int}
+    line::Int
+    weight::Float64
+    W::Matrix{Float64}      # (2, nalpha) projection
+    Q::Matrix{Float64}      # (nalpha, 2) reconstruction
+    inverses::Array{Float64,3}
+end
+
+function L01LineSmoother(op::DKEOperator{Float64}, line::Symbol; weight::Real=1.0)
+    line in (:t, :z) || throw(ArgumentError("line must be :t or :z"))
+    na, nt, nz, nx, ns = state_size(op)
+    tr, C, w = op.trajectories, op.collisions, op.weights
+    along_t = line == :t
+    n, nother = along_t ? (nt, nz) : (nz, nt)
+    xi, wxi = op.pitchgrid.xi, op.pitchgrid.wxi
+    Q = hcat(ones(na), xi)
+    W = permutedims(hcat(0.5 .* wxi, 1.5 .* wxi .* xi))
+
+    blocks = line_blocks(op, line)                       # (n, n, na * nother * nx * ns)
+    Da = _stencil_matrices(tr.Da)
+    Dl = _stencil_matrices(along_t ? tr.Dt : tr.Dz)
+    wind, line_weight = along_t ? (tr.wt, w[3]) : (tr.wz, w[4])
+
+    # collision coupling across speed projected on P_l, per species: point Jacobi over
+    # speed diverges once an eigenvalue of D⁻¹K exceeds 2, so the diagonal is scaled up
+    # just enough to cap it
+    WQ = W * Q
+    WDQ = W * C.D * Q
+    WT = W * C.Txi                                        # (2, nL)
+    TQ = C.Txi_inv * Q                                    # (nL, 2)
+    shift = zeros(2, nx, ns)
+    for s in 1:ns, l in 1:2
+        K = zeros(nx, nx)
+        for x in 1:nx, y in 1:nx
+            jy, jx = y + nx * (s - 1), x + nx * (s - 1)
+            v = C.Klocal[jy, jx] * WQ[l, l]
+            y == x && (v += -C.weights[1] * C.nus[x, s] / 2 * WDQ[l, l])
+            for lp in 1:C.nL
+                v += C.KGH[jy, jx, lp] * WT[l, lp] * TQ[lp, l]
+            end
+            K[y, x] = v
+        end
+        d = diag(K)
+        scale = max(1.0, _power_lambda_max(K ./ d) / L01_COLLISION_JACOBI_CAP)
+        shift[l, :, s] .= (scale - 1) .* d
+    end
+
+    inverses = zeros(2n, 2n, nother * nx * ns)
+    for s in 1:ns, i in 1:nx
+        j = i + nx * (s - 1)
+        # pitch coupling of collisions, the same at every point
+        col = (-C.weights[1] * C.nus[i, s] / 2) .* C.D
+        for l in 1:C.nL
+            col .+= C.KGH[j, j, l] .* (view(C.Txi, :, l) * transpose(view(C.Txi_inv, l, :)))
+        end
+        for o in 1:nother
+            B = zeros(2n, 2n)
+            for a in 1:na
+                Dab = view(blocks, :, :, a + na * (o - 1 + nother * (i - 1 + nx * (s - 1))))
+                for m in 1:2, l in 1:2
+                    c = W[l, a] * Q[a, m]
+                    for q in 1:n, p in 1:n
+                        B[2(p-1)+l, 2(q-1)+m] += c * Dab[p, q]
+                    end
+                end
+            end
+            for p in 1:n
+                t, z = along_t ? (p, o) : (o, p)
+                P = w[2] .* _upwind_rows(view(tr.wa, :, t, z, i, s), Da) .+ col
+                for a in 1:na
+                    P[a, a] = 0
+                end
+                k2 = W * P * Q
+                if nother == 1
+                    # no upwind diagonal of the other direction to stiffen the modes
+                    # that are constant along the line: the streaming diagonal along
+                    # the line stands in for it
+                    line_wind = along_t ? view(wind, :, p, o, i, s) : view(wind, :, o, p, i, s)
+                    s_a = [abs(line_weight * v * (v > 0 ? Dl[2][p, p] : Dl[1][p, p])) for v in line_wind]
+                    k2 .+= W * (s_a .* Q)
+                end
+                for m in 1:2, l in 1:2
+                    B[2(p-1)+l, 2(p-1)+m] += k2[l, m] + (l == m ? shift[l, i, s] : 0.0)
+                end
+            end
+            inverses[:, :, o+nother*(i-1+nx*(s-1))] .= inv(B)
+        end
+    end
+    return L01LineSmoother((na, nt, nz, nx, ns), along_t ? 2 : 3, weight, W, Q, inverses)
+end
+
+function smooth!(dx::AbstractVector, S::L01LineSmoother, r::AbstractVector)
+    na, nt, nz, nx, ns = S.dims
+    c = reshape(S.W * reshape(r, na, :), 2, nt, nz, nx, ns)
+    y = similar(c)
+    n, nother = S.line == 2 ? (nt, nz) : (nz, nt)
+    Threads.@threads for b in 1:(nother*nx*ns)
+        o = (b - 1) % nother + 1
+        tail = (b - 1) ÷ nother + 1
+        cv = S.line == 2 ? view(reshape(c, 2, nt, nz, nx * ns), :, :, o, tail) : view(reshape(c, 2, nt, nz, nx * ns), :, o, :, tail)
+        yv = S.line == 2 ? view(reshape(y, 2, nt, nz, nx * ns), :, :, o, tail) : view(reshape(y, 2, nt, nz, nx * ns), :, o, :, tail)
+        yv .= reshape(view(S.inverses, :, :, b) * vec(collect(cv)), 2, n)
+    end
+    mul!(reshape(dx, na, :), S.Q, reshape(y, 2, :), S.weight, false)
+    return dx
+end

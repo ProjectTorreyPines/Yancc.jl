@@ -25,11 +25,14 @@ include("solve_reference.jl")
 include("mdke.jl")
 include("gmres.jl")
 include("gcrot.jl")
+include("linalg.jl")
 include("multigrid/levels.jl")
 include("multigrid/transfer.jl")
 include("multigrid/smoothers.jl")
 include("multigrid/cycle.jl")
 include("solve_mdke.jl")
+include("dke_blocks.jl")
+include("solve_dke.jl")
 include("solve_tokamak.jl")
 include("batch/backend.jl")
 include("batch/batched_operator.jl")
@@ -47,5 +50,6 @@ export DKEOperator, DKESolution, solve_dke_reference, conductive_heat_flux
 export solve_dke_tokamak, solve_dke_tokamak!, TokamakPreconditioner, TokamakCache
 export solve_dke_tokamak_batch
 export MDKEOperator, MDKESolution, solve_mdke_reference, monoenergetic_coefficients, solve_mdke
+export solve_dke
 
 end

@@ -14,6 +14,7 @@ include(joinpath(@__DIR__, "golden", "layout.jl"))
     include("test_mdke.jl")
     include("test_krylov.jl")
     include("test_multigrid.jl")
+    include("test_multigrid_dke.jl")
     # opt-in: needs an NVIDIA GPU and an environment with CUDA and CUDSS
     if get(ENV, "YANCC_TEST_GPU", "0") == "1"
         include("test_cuda_ext.jl")
