@@ -133,6 +133,27 @@ Fluxes relative to a converged solution for a circular surface with D + C + e
 is needed for the same accuracy). The upwind stencil `"4d"` needs about `ntheta = 81`
 and `nalpha = 129` for the accuracy of the second row.
 
+### Recommended grids
+
+For core plasmas of present experiments, use `p1 = "4z"` with `nalpha = 129` and
+`ntheta = 81`. Over about 400 core cases each of DIII-D, MAST-U and NSTX (r/a from 0.1 to
+0.9, D + C + e, sonic rotation, `nx = 10`), 90 % of the cases are then within 0.9 %
+(DIII-D) and 0.04 % (MAST-U, NSTX) of the solution with 513 pitch angle points, for the
+worst of the particle and heat fluxes, parallel flows and bootstrap current. The centred
+stencil `"4z"` is the default of `DKEOperator` with `rotation`.
+
+Both grids matter. With 41 poloidal points a tail of cases stays 3 to 5 % off whatever
+the pitch angle grid, while 81 points agree with 161 to 0.15 %. With 65 pitch angle
+points the low aspect ratio cases are within 3 %, but DIII-D cases are up to 13 % off.
+
+At low collisionality the pitch angle grid has to be finer. With the collisionality of
+200 DIII-D cases divided by 100, `"4z"` is converged at `nalpha = 257` (0.03 % median
+change to 513).
+
+`"4z"` should be used with odd numbers of points. A few cases in a hundred stagnate from
+`nalpha = 257` up at low aspect ratio, with either stencil; the solver status reports
+them.
+
 The cost grows with the number of species (about 1.2 s for four and 2 s for five at
 65 × 41, mostly the coarse factorization). Between the iterations of a transport
 solver, `solve_dke_tokamak!` with a `TokamakCache` reuses the preconditioner and starts
