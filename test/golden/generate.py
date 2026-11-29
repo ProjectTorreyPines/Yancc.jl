@@ -483,10 +483,55 @@ def resample():
             d[f"e{nt}x{nz}_{k}"] = A(getattr(f1, k))
     save("resample", d)
 
+# ------------------------------------------------------------------------- Krylov
+def krylov():
+    import lineax as lx
+    from yancc._krylov import gcrotmk
+
+    n = 80
+    i = np.arange(n * n, dtype=np.float64)
+    Bm = (np.sin(0.61 * i + 0.3) * np.cos(0.0123 * i)).reshape(n, n)
+    Amat = 2 * np.eye(n) + 2.5 * Bm / np.sqrt(n) + np.diag(np.linspace(0, 6, n))
+    b = test_vector(n)
+    Mmat = np.diag(1 / np.diag(Amat))
+    w = 1 + 0.9 * np.sin(0.4 * np.arange(n)) ** 2
+    floor = 1e-6 * (1 + np.cos(0.3 * np.arange(n)) ** 2)
+    d = {"A": Amat, "b": b, "M": Mmat, "w": w, "floor": floor}
+    Aop = lx.MatrixLinearOperator(jnp.asarray(Amat))
+    Mop = lx.MatrixLinearOperator(jnp.asarray(Mmat))
+    cases = {
+        "plain": dict(m=6, k=3, rtol=1e-10, maxiter=60),
+        "nostab": dict(m=6, k=3, rtol=1e-10, maxiter=60, stabilize_every=0),
+        "prec": dict(m=5, k=2, rtol=1e-11, maxiter=60, MR=Mop),
+        "linear": dict(m=5, k=2, rtol=1e-11, maxiter=60, MR=Mop, flexible=False),
+        "weights": dict(m=6, k=3, rtol=1e-9, maxiter=60, MR=Mop, weights=jnp.asarray(w)),
+        "floor": dict(m=6, k=3, rtol=1e-9, maxiter=60, residual_floor=jnp.asarray(floor)),
+        "long": dict(m=40, k=4, rtol=1e-12, maxiter=5),
+    }
+    out = {}
+    for name, kw in cases.items():
+        x, j, nmv, res, ok, C, U = gcrotmk(Aop, jnp.asarray(b), **kw)
+        out[name] = (x, C, U)
+        true = np.linalg.norm(Amat @ np.asarray(x) - b) / np.linalg.norm(b)
+        print(f"   gcrot {name}: outer={int(j)} nmv={int(nmv)} res={float(res):.2e} true={true:.2e} ok={bool(ok)}")
+        d[name + "_x"], d[name + "_info"] = A(x), A([j, nmv, res, ok])
+        d[name + "_U"], d[name + "_C"] = A(U), A(C)
+    # warm start on a nearby right hand side with the recycled directions
+    b2 = b + 0.05 * np.cos(0.2 * np.arange(n))
+    for name, kw in (("warm", {}), ("warm_w", dict(weights=jnp.asarray(w)))):
+        src = "plain" if name == "warm" else "weights"
+        x0, C0, U0 = out[src]
+        kws = dict(cases[src]); kws.update(kw)
+        x, j, nmv, res, ok, C, U = gcrotmk(Aop, jnp.asarray(b2), x0=x0, U=U0, C=C0, **kws)
+        print(f"   gcrot {name}: outer={int(j)} nmv={int(nmv)} res={float(res):.2e}")
+        d[name + "_x"], d[name + "_info"] = A(x), A([j, nmv, res, ok])
+    d["b2"] = b2
+    save("krylov", d)
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
     for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
-                 mdke, resample):
+                 mdke, resample, krylov):
         if not ONLY or case.__name__ in ONLY:
             case()
