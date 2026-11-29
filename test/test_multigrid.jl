@@ -74,3 +74,26 @@ end
     again = solve_mdke(field, pg, er, nu; preconditioner=M, guess=sol, rtol=1e-8)
     @test again.iterations == [1, 1]
 end
+
+# W7-X (EIM configuration, s = 0.2) at 65 × 17 × 33 against the MONKES database and the
+# Python solves. MONKES uses the magnitude of the Boozer Jacobian, which for this field
+# reverses the electric field and the signs of D13 and D31.
+@testset "W7-X monoenergetic coefficients" begin
+    d = golden("monkes_w7x")
+    field = golden_field(d)
+    pg = UniformPitchAngleGrid(65)
+    sgn = d["sign"]
+    for (i, row) in enumerate(eachrow(d["monkes"]))
+        nuhat, erhat, D11, D31, D13, D33 = row
+        sol = solve_mdke(field, pg, sgn * erhat * field.a_minor, nuhat; multigrid=(; coarse_N=1000))
+        D = monoenergetic_coefficients(sol; dkes=true)
+        py = d["python"][i, :]
+        @test sol.iterations == py[1:2]
+        @test relerr(D, permutedims(reshape(py[3:11], 3, 3))) < 2e-4
+        @test D[1, 1] ≈ D11 rtol = 5e-2
+        @test sgn * D[3, 1] ≈ D31 rtol = 5e-2 atol = 1e-4
+        @test sgn * D[1, 3] ≈ D13 rtol = 5e-2 atol = 1e-4
+        @test D[3, 3] ≈ D33 rtol = 5e-2
+        @test D[3, 1] ≈ -D[1, 3] rtol = 1e-2 atol = 1e-4   # Onsager symmetry
+    end
+end

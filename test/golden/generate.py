@@ -607,10 +607,43 @@ def multigrid_mdke():
         d[tag + "_Dij"] = A(sol.get("Dij"))
     save("multigrid_mdke", d)
 
+def monkes_w7x():
+    """W7-X EIM at s = 0.2: field arrays, MONKES coefficients and the Python solves."""
+    from yancc.solve import solve_mdke
+
+    dat = np.loadtxt(
+        os.path.join(REPO, "tests/data/monkes_Monoenergetic_Database_w7x_eim.dat"),
+        skiprows=1,
+    )
+    idx = [15, 20, 25, 51, 56, 61]
+    field = Field.from_booz_xform(
+        os.path.join(REPO, "tests/data/boozmn_wout_w7x_eim.nc"), np.sqrt(0.2), 17, 33,
+        cutoff=1e-5,
+    )
+    pg = UniformPitchAngleGrid(65)
+    d = field_data(field)
+    # columns: nuhat, erhat, D11, D31, D13, D33
+    d["monkes"] = A(dat[idx][:, [0, 1, 5, 6, 7, 8]])
+    sign = float(jnp.sign(field.G + field.iota * field.I))
+    d["sign"] = np.asarray(sign)
+    out = []
+    for i in idx:
+        nuhat, erhat = dat[i, 0], dat[i, 1]
+        sol, info = solve_mdke(
+            field, pg, sign * erhat * field.a_minor, nuhat,
+            multigrid_options={"coarse_N": 1000},
+        )
+        D = np.asarray(sol.get("Dij_DKES"))
+        print(f"   w7x idx={i} nu={nuhat:.2e} er={erhat:.2e} nmv={int(info['nmv1'])},"
+              f"{int(info['nmv2'])} D11={D[0, 0]:.4e} (monkes {dat[i, 5]:.4e})")
+        out.append([info["nmv1"], info["nmv2"], *D.flatten()])
+    d["python"] = A(out)
+    save("monkes_w7x", d)
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
     for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
-                 mdke, resample, krylov, multigrid_mdke):
+                 mdke, resample, krylov, multigrid_mdke, monkes_w7x):
         if not ONLY or case.__name__ in ONLY:
             case()
