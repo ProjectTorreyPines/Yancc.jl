@@ -19,7 +19,7 @@ function level_operator(op::DKEOperator{T}, field::Field, pitchgrid::UniformPitc
         pitch_projection(Txi, pitchgrid.wxi), c.exchange, c.Klocal, c.KGH, c.Kexchange)
     tr = Trajectories(field, pitchgrid, op.speedgrid, op.species, op.Erho; p1)
     dr = volume_element(field)
-    return DKEOperator{T}(field, pitchgrid, op.speedgrid, op.species, op.background, op.Erho, op.weights, tr, col, dr ./ sum(dr))
+    return DKEOperator{T}(field, pitchgrid, op.speedgrid, op.species, op.background, op.Erho, op.weights, tr, col, dr ./ sum(dr), op.lnlambda)
 end
 
 "Dense matrix of the operator (without border), built column by column."
@@ -74,11 +74,14 @@ end
 Preconditioner of the bordered drift kinetic system: a multigrid cycle on the kinetic
 operator, with the sources and constraints handled by projection.
 """
-struct DKEPreconditioner{M}
+struct DKEPreconditioner{M,O,F}
     multigrid::M
     B::Matrix{Float64}
     C::Matrix{Float64}
     CBinv::Matrix{Float64}
+    op::O                       # operator and border the fluid correction was built for
+    border::DKEBorder{Float64}
+    fluid::F                    # FluidCorrection or nothing
 end
 
 """
@@ -96,12 +99,15 @@ Keywords:
 - `smooth_weights`: a relaxation weight for all smoothers, or a `Dict` from smoother
   name to weight; the others use their defaults.
 - `v1 = 3`, `v2 = 3`, `cycle_index = 1`, `coarse_weight = 1`: the cycle.
+- `fluid_correction = true`: solve exactly for the density, energy and parallel flow
+  of the collisional species, see [`FluidCorrection`](@ref); `fluid_weights` overrides
+  the weight of each species.
 """
 function dke_preconditioner(op::DKEOperator{Float64}; p1::AbstractString=DEFAULT_P1_MULTIGRID,
     p2::Integer=DEFAULT_P2_MULTIGRID, coarse_N::Integer=8000, max_grids=nothing, coarsening_factor=nothing,
     resolutions=nothing, min_na=nothing, min_nt=nothing, min_nz=nothing,
     smooth_type::AbstractString="plane,s,x,a,l01t,l01z", smooth_weights=nothing, v1::Integer=3, v2::Integer=3,
-    cycle_index::Integer=1, coarse_weight::Real=1.0)
+    cycle_index::Integer=1, coarse_weight::Real=1.0, fluid_correction::Bool=true, fluid_weights=nothing)
 
     na, nt, nz, nx, ns = state_size(op)
     min_n = _stencil_reach(p1, p2) + 1
@@ -145,8 +151,11 @@ function dke_preconditioner(op::DKEOperator{Float64}; p1::AbstractString=DEFAULT
     end
     coarse = DenseLUInverse(_shifted_matrix(levels[1].op))
     mg = Multigrid(levels, coarse; cycle_index, v1, v2, coarse_weight)
-    B, Cm = border_matrices(op)
-    return DKEPreconditioner(mg, B, Cm, pinv(Cm * B))
+    border = DKEBorder(op)
+    B, Cm = border_matrices(op, border)
+    fw = fluid_weights === nothing ? Yancc.fluid_weights(op) : Float64.(fluid_weights)
+    fluid = fluid_correction && any(!iszero, fw) ? FluidCorrection(op, border; weights=fw) : nothing
+    return DKEPreconditioner(mg, B, Cm, pinv(Cm * B), op, border, fluid)
 end
 
 """
@@ -156,6 +165,19 @@ Approximate solution of the bordered system for the right hand side `r = [vec(f)
 the multigrid cycle acts between projections that remove the null space components.
 """
 function precondition!(z::AbstractVector, P::DKEPreconditioner, r::AbstractVector)
+    P.fluid === nothing && return _precondition_kinetic!(z, P, r)
+    # F r + M (r - A F r)
+    zf = similar(z)
+    apply_fluid!(zf, P.fluid, r)
+    t = similar(r)
+    apply_bordered!(t, P.op, P.border, zf)
+    t .= r .- t
+    _precondition_kinetic!(z, P, t)
+    z .+= zf
+    return z
+end
+
+function _precondition_kinetic!(z::AbstractVector, P::DKEPreconditioner, r::AbstractVector)
     N = size(P.B, 1)
     x1, x2 = view(r, 1:N), view(r, (N+1):length(r))
     cb = P.CBinv * (P.C * x1)
@@ -193,19 +215,26 @@ function _rounding_scale(op::DKEOperator{Float64})
     return vcat(vec(s), zeros(2ns))
 end
 
+_needs_flexible(P::DKEPreconditioner) = P.fluid !== nothing
+_needs_flexible(P) = true
+
 # solve the bordered system; returns the solution vector and the solver information
 function _solve_dke(op::DKEOperator{Float64}, EparB::Real, preconditioner; rtol, atol, m, k, maxiter, guess, recycle,
-    entropy_norm::Bool, verbose::Bool)
+    entropy_norm::Bool, verbose::Bool, flexible::Bool=false, rhs=nothing)
     border = DKEBorder(op)
     N = prod(state_size(op))
-    b = zeros(system_size(op))
-    b[1:N] .= vec(dke_rhs(op, EparB))
+    if rhs === nothing
+        b = zeros(system_size(op))
+        b[1:N] .= vec(dke_rhs(op, EparB))
+    else
+        b = rhs
+    end
     x = guess === nothing ? zeros(length(b)) : copy(guess)
     A!(y, v) = apply_bordered!(y, op, border, v)
     M!(z, r) = precondition!(z, preconditioner, r)
     weights = entropy_norm ? _entropy_weights(op) : nothing
     U, C = recycle === nothing ? (nothing, nothing) : recycle
-    _, info = gcrotmk!(x, A!, b, M!; rtol, atol, m, k, maxiter, flexible=false, weights, residual_floor=_rounding_scale(op),
+    _, info = gcrotmk!(x, A!, b, M!; rtol, atol, m, k, maxiter, flexible, weights, residual_floor=_rounding_scale(op),
         U, C, verbose)
     bnorm = weights === nothing ? norm(b) : sqrt(sum(weights .* abs2.(b)))
     return x, merge(info, (; relative_residual=info.residual / bnorm))
@@ -226,6 +255,10 @@ Keywords:
 - `multigrid`: named tuple of options for [`dke_preconditioner`](@ref).
 - `preconditioner`: one built earlier, for this or a nearby case.
 - `entropy_norm = true`: weight each species' residual by `T v_th⁶ / n`.
+- `flexible`: keep the preconditioned Krylov basis (twice the memory) instead of
+  rebuilding the update with one more application of the preconditioner. On by default
+  when the fluid correction is active: its output is large and nearly cancels in the
+  residual, so the rebuilt update is not accurate enough to converge to tight tolerances.
 - `verbose`.
 
 `sol.iterations` is the number of operator applications and `sol.residual` the final
@@ -233,9 +266,10 @@ relative residual.
 """
 function solve_dke(op::DKEOperator{Float64}; EparB::Real=0.0, rtol::Real=1e-5, atol::Real=0.0, m::Integer=150,
     k::Integer=10, maxiter::Integer=10, multigrid=(;), preconditioner=nothing, entropy_norm::Bool=true,
-    verbose::Bool=false)
+    flexible::Union{Nothing,Bool}=nothing, verbose::Bool=false)
     P = preconditioner === nothing ? dke_preconditioner(op; multigrid...) : preconditioner
-    x, info = _solve_dke(op, EparB, P; rtol, atol, m, k, maxiter, guess=nothing, recycle=nothing, entropy_norm, verbose)
+    x, info = _solve_dke(op, EparB, P; rtol, atol, m, k, maxiter, guess=nothing, recycle=nothing, entropy_norm, verbose,
+        flexible=something(flexible, _needs_flexible(P)))
     info.converged || @warn "solve_dke did not converge" residual = info.relative_residual
     return DKESolution(op, x; iterations=info.nmv, residual=info.relative_residual)
 end

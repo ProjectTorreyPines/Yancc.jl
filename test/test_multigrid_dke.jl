@@ -78,3 +78,60 @@ end
     @test relerr(sol.heat_flux, ref.heat_flux) < 1e-6
     @test relerr(sol.JparB, ref.JparB) < 1e-6
 end
+
+# Fluid correction of the preconditioner at high collisionality.
+@testset "fluid correction $tag" for tag in ("f", "g")
+    d = golden("fluid_dke")
+    nx, na, Erho, cN = d[tag*"_params"]
+    op = DKEOperator(golden_field(d), UniformPitchAngleGrid(Int(na)), MaxwellSpeedGrid(Int(nx)), golden_species(d, tag * "_"), Erho)
+    @test Yancc.fluid_weights(op) ≈ d[tag*"_weights"] rtol = 1e-10
+    F = Yancc.FluidCorrection(op)
+    dims = Yancc.state_size(op)
+    N = prod(dims)
+    v = vcat(vec(pystate(test_vector(N), dims)), test_vector(4) .* 1e-3)
+    z = similar(v)
+    Yancc.apply_fluid!(z, F, v)
+    @test relerr(pysub(reshape(z[1:N], dims)), d[tag*"_fluid_f"]) < 1e-8
+    @test relerr(z[(N+1):end], d[tag*"_fluid_s"]) < 1e-8
+    # exact on the fluid subspace: the fluid moments of the residual vanish
+    F1 = Yancc.FluidCorrection(op; weights=ones(2))
+    border = Yancc.DKEBorder(op)
+    b = zeros(N + 4)
+    b[1:N] .= vec(Yancc.dke_rhs(op, 0.05))
+    Yancc.apply_fluid!(z, F1, b)
+    t = similar(b)
+    Yancc.apply_bordered!(t, op, border, z)
+    moments(x) = Yancc._fluid_restrict(F1.Psi, reshape(x[1:N], dims))
+    @test norm(moments(b .- t)) < 1e-9 * norm(moments(b))
+    tag == "g" && continue
+    for (fc, key) in ((false, "_solve"), (true, "_fluid"))
+        sol = solve_dke(op; EparB=0.05, multigrid=(; coarse_N=Int(cN), fluid_correction=fc))
+        @test sol.residual < 1e-5
+        @test isapprox(sol.iterations, d[tag*key*"_info"][1]; atol=3)
+        for k in (:particle_flux, :heat_flux, :VparB, :JparB)
+            @test relerr(getfield(sol, k), d["$(tag)$(key)_$k"]) < 1e-5
+        end
+    end
+end
+
+# NCSX at rho = 0.5 against SFINCS scans of the radial electric field and the Python
+# solves (yancc's test_solve_dke_ncsx_1species and _2species).
+@testset "NCSX against SFINCS, $tag" for tag in ("one", "two")
+    d = golden("sfincs_ncsx")
+    nx, na, ll = d[tag*"_params"]
+    field = golden_field(d, tag * "_field_")
+    sp = golden_species(d, tag * "_")
+    scale(k) = 5e-2 .* vec(sum(abs, d["$(tag)_sfincs_$k"]; dims=1)) ./ size(d["$(tag)_sfincs_$k"], 1)
+    for idx in (0, 10, 20)
+        op = DKEOperator(field, UniformPitchAngleGrid(Int(na)), MaxwellSpeedGrid(Int(nx)), sp, d[tag*"_Erho"][idx+1]; lnlambda=ll)
+        sol = solve_dke(op; multigrid=(; max_grids=3, coarse_N=2000))
+        key = "$(tag)_$(idx)_fluid"
+        @test sol.residual < 1e-5
+        @test isapprox(sol.iterations, d[key*"_info"][1]; atol=2)
+        for k in (:particle_flux, :heat_flux, :VparB)
+            ref = d["$(key)_$k"]
+            @test all(abs.(getfield(sol, k) .- ref) .< 2e-4 .* maximum(abs, ref) .+ 1e-3 .* scale(k))
+            @test all(abs.(getfield(sol, k) .- d["$(tag)_sfincs_$k"][idx+1, :]) .< scale(k))
+        end
+    end
+end

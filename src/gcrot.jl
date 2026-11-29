@@ -213,8 +213,12 @@ function gcrotmk!(x::AbstractVector{T}, A!, b::AbstractVector, M! = nothing; rto
         if C === nothing
             C0 = similar(U0)
             for i in axes(U0, 2)
-                Aw!(view(C0, :, i), U0[:, i])
-                nmv += 1
+                if iszero(view(U0, :, i))      # unused column
+                    fill!(view(C0, :, i), 0)
+                else
+                    Aw!(view(C0, :, i), U0[:, i])
+                    nmv += 1
+                end
             end
         else
             C0 = reshape(C, n, :)

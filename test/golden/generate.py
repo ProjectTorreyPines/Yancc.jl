@@ -699,10 +699,280 @@ def multigrid_dke():
                 d[key + "_" + KEY[o]] = A(sol.get(o))
     save("multigrid_dke", d)
 
+def sfincs_ncsx():
+    """NCSX at rho = 0.5 against SFINCS radial electric field scans (yancc's
+    test_solve_dke_ncsx_1species and _2species): fields, SFINCS results converted to
+    the SI outputs of yancc, and the Python solves at three electric fields."""
+    from yancc.solve import solve_dke
+
+    wout = os.path.join(REPO, "tests", "data", "wout_NCSX.nc")
+    nbar, mbar = 1e20, 1.67262192595e-27
+    vbar = np.sqrt(2 * 1e3 * 1.602176634e-19 / mbar)
+    setups = {
+        "one": (15, 31, 61, [Hydrogen], "20251212-01_sfincs_yancc_benchmark_NCSX_1species_Er_scan.txt"),
+        "two": (16, 30, 62, [Electron, Hydrogen], "20260528-01_sfincs_yancc_benchmark_NCSX_2species_Er_scan.txt"),
+    }
+    d = {}
+    for tag, (nt, nz, na, kinds, fname) in setups.items():
+        field = Field.from_vmec(wout, 0.5, nt, nz)
+        sp = [
+            LocalMaxwellian(k, 0.8e3, 1.5e20, -2e3 * field.a_minor, -0.4e20 * field.a_minor)
+            for k in kinds
+        ]
+        ns = len(sp)
+        raw = np.loadtxt(os.path.join(REPO, "tests", "data", fname), skiprows=1)
+        d.update({tag + "_" + k: v for k, v in field_data(field).items()})
+        d.update(species_data(sp, tag + "_"))
+        d[tag + "_params"] = A([6, na, 17.0])
+        d[tag + "_Erho"] = A(raw[:, 0] * field.a_minor * 1000)
+        dens = A([s.density for s in sp])
+        d[tag + "_sfincs_VparB"] = raw[:, 1 : 1 + ns] * vbar * nbar / dens
+        d[tag + "_sfincs_particle_flux"] = raw[:, 1 + ns : 1 + 2 * ns] * nbar * vbar / field.a_minor
+        d[tag + "_sfincs_heat_flux"] = raw[:, 1 + 2 * ns : 1 + 3 * ns] * nbar * vbar**3 * mbar / field.a_minor
+        pg, sg = UniformPitchAngleGrid(na), MaxwellSpeedGrid(6)
+        for idx in (0, 10, 20):
+            for fc in (False, True):
+                sol, info = solve_dke(
+                    field, pg, sg, sp, Erho=float(d[tag + "_Erho"][idx]), coulomb_log=17,
+                    rtol=1e-5, multigrid_options={"max_grids": 3, "coarse_N": 2000},
+                    fluid_correction=fc,
+                )
+                key = f"{tag}_{idx}_" + ("fluid" if fc else "solve")
+                print(f"   ncsx {key}: nmv={int(info['nmv'])} res={float(info['res']):.1e} "
+                      f"flux={np.asarray(sol.get('<particle_flux>'))}", flush=True)
+                d[key + "_info"] = A([info["nmv"], info["res"]])
+                for o in OUTPUTS:
+                    d[key + "_" + KEY[o]] = A(sol.get(o))
+    save("sfincs_ncsx", d)
+
+def fluid_dke():
+    """Fluid correction at high collisionality: weights, the correction applied to a
+    vector, and solves with and without it."""
+    from yancc._fluid import FluidOperator, fluid_weights
+    from yancc._linalg import BorderedOperator
+    from yancc.solve import solve_dke
+
+    sub = lambda v: A(v)[::7]
+    field = stellarator_field(nt=5, nz=7)
+    d = field_data(field)
+    cases = {
+        # (temperatures of H and e [eV], density [m^-3], Erho)
+        "f": (60.0, 50.0, 4e20, 50.0),
+        "g": (300.0, 20.0, 1e20, 0.0),
+    }
+    nx, na, cN = 3, 27, 750
+    sg, pg = MaxwellSpeedGrid(nx), UniformPitchAngleGrid(na)
+    for tag, (Ti, Te, n0, Erho) in cases.items():
+        mk = lambda s, T0: GlobalMaxwellian(
+            s, lambda x: T0 * (1 - x**2), lambda x: n0 * (1 - x**4)
+        ).localize(0.5)
+        sp = [mk(Hydrogen, Ti), mk(Electron, Te)]
+        d.update(species_data(sp, tag + "_"))
+        d[tag + "_params"] = A([nx, na, Erho, cN])
+        w = fluid_weights(sp, field)
+        print(f"   fluid {tag} weights", np.asarray(w))
+        d[tag + "_weights"] = A(w)
+        pot = RosenbluthPotentials(sg, sp, nL=8)
+        Aop = DKE(field, pg, sg, sp, Erho, potentials=pot, gauge=False)
+        B = DKESources(field, pg, sg, sp)
+        C = DKEConstraint(field, pg, sg, sp, True)
+        F = FluidOperator(BorderedOperator(Aop, B, C), sp, sg, pg, field)
+        n = Aop.in_size()
+        x = jnp.asarray(test_vector(n))
+        x2 = jnp.asarray(test_vector(2 * len(sp))) * 1e-3
+        y1, y2 = F.mv((x, x2))
+        d[tag + "_fluid_f"], d[tag + "_fluid_s"] = sub(y1), A(y2)
+        if tag == "g":
+            continue  # neither variant converges at this temperature ratio
+        for fc in (False, True):
+            # default tolerance: tighter ones are at the rounding limit of this
+            # preconditioner, where the number of iterations is not reproducible
+            sol, info = solve_dke(
+                field, pg, sg, sp, Erho, 0.05, multigrid_options=dict(coarse_N=cN),
+                rtol=1e-5, fluid_correction=fc,
+            )
+            key = tag + ("_fluid" if fc else "_solve")
+            print(f"   solve_dke {key}: nmv={int(info['nmv'])} res={float(info['res']):.1e}")
+            d[key + "_info"] = A([info["nmv"], info["res"]])
+            for o in OUTPUTS:
+                d[key + "_" + KEY[o]] = A(sol.get(o))
+    save("fluid_dke", d)
+
+# ------------------------------------------------------------------ root finding
+ROOT_CASES = {
+    # name: (function of x (jax), bounds, guess, number of roots asked for)
+    "cubic": (lambda x: (x + 2) * (x - 0.5) * (x - 3) / 10, (-5.0, 5.0), 0.0, 3),
+    "pair": (lambda x: ((x - 1) ** 2 - 1e-4) * (x + 2) / 5, (-3.0, 3.0), 0.0, 3),
+    "saturated": (lambda x: jnp.tanh(3 * (x - 1.2)) * (1 + 0.1 * x), (-4.0, 4.0), -3.0, 2),
+    "currents": (
+        lambda x: (jnp.exp(0.8 * x) - 1.5 - 0.9 * jnp.sin(1.3 * x))
+        / (jnp.exp(0.8 * x) + jnp.abs(1.5 + 0.9 * jnp.sin(1.3 * x))),
+        (-6.0, 4.0), -1.0, 3,
+    ),
+    "none": (lambda x: 1 + x**2, (-2.0, 2.0), 0.5, 1),
+}
+
+
+def roots():
+    from yancc._root import deflated_root_scalar
+
+    d = {}
+    for name, (f, bounds, x0, n) in ROOT_CASES.items():
+        for method in ("secant", "newton"):
+            fun = lambda x, nev, f=f: (f(x), nev + 1)
+            xs, (nsearch, ok, fs, ks, nev, _) = deflated_root_scalar(
+                fun, x0, n, args=jnp.array(0), bounds=bounds, method=method,
+                carry_state=True, full_output=True,
+            )
+            print(f"   roots {name} {method}: {np.asarray(xs)} searches={int(nsearch)} steps={np.asarray(ks)}")
+            d[f"{name}_{method}_x"] = A(xs)
+            d[f"{name}_{method}_info"] = A([nsearch, *np.asarray(ks)])
+    save("roots", d)
+
+
+def ambipolar():
+    """Ambipolar electric fields of a small stellarator case."""
+    from yancc.solve import solve_dke_ambipolar
+
+    field = stellarator_field(nt=5, nz=7)
+    mk = lambda s, T0, n0: GlobalMaxwellian(
+        s, lambda x: T0 * (1 - x**2), lambda x: n0 * (1 - x**4)
+    ).localize(0.5)
+    d = field_data(field)
+    for tag, (Ti, Te, n0) in {"a": (3.0e3, 6.0e3, 3e19), "b": (2.0e3, 2.0e3, 1e20)}.items():
+        sp = [mk(Hydrogen, Ti, n0), mk(Electron, Te, n0)]
+        d.update(species_data(sp, tag + "_"))
+        Erho, sols, info = solve_dke_ambipolar(
+            field, UniformPitchAngleGrid(15), MaxwellSpeedGrid(3), sp, 3,
+            multigrid_options=dict(coarse_N=750),
+        )
+        print(f"   ambipolar {tag}: Erho={np.asarray(Erho)} success={np.asarray(info['success'])} "
+              f"res={np.asarray(info['residual'])} nmv_total={int(info['nmv_total'])}")
+        d[tag + "_Erho"] = A(Erho)
+        d[tag + "_success"] = A(info["success"])
+        d[tag + "_scale"] = A(info["scale"])
+        d[tag + "_particle_flux"] = A([s.get("<particle_flux>") for s in sols])
+        d[tag + "_heat_flux"] = A([s.get("<heat_flux>") for s in sols])
+    save("ambipolar", d)
+
+# ----------------------------------------------------------------------- loaders
+def loaders():
+    """Small equilibrium files cut from the NCSX files of the yancc repository (a few
+    radial points and the lowest modes; no longer equilibria, but valid input for the
+    loaders), the variables read from them, and the fields the Python loaders return."""
+    from netCDF4 import Dataset
+
+    data = os.path.join(REPO, "tests", "data")
+    keys = [
+        "rho", "B_sup_t", "B_sup_z", "B_sub_t", "B_sub_z", "Bmag", "sqrtg", "dBdt",
+        "dBdz", "Psi", "iota", "R_major", "a_minor", "B0", "I", "G",
+    ]
+
+    def store(prefix, field):
+        for k in keys:
+            d[prefix + k] = A(getattr(field, k))
+        d[prefix + "NFP"] = np.asarray(int(field.NFP))
+
+    def cut(src, dst, radial, modes, names, ns):
+        """Copy `names` from src to dst, keeping every `radial`-th surface and the
+        modes selected for each mode dimension."""
+        out = {}
+        with Dataset(src) as fin, Dataset(dst, "w", format="NETCDF3_64BIT_OFFSET") as fout:
+            for name in names:
+                if name not in fin.variables:
+                    continue
+                v = fin.variables[name]
+                a = v[:].filled()
+                dims = []
+                for ax, dim in enumerate(v.dimensions):
+                    if dim in modes:
+                        a = np.take(a, modes[dim], axis=ax)
+                    elif dim in radial:
+                        a = np.take(a, radial[dim], axis=ax)
+                    name_d = dim
+                    if name_d not in fout.dimensions:
+                        fout.createDimension(name_d, a.shape[ax])
+                    dims.append(name_d)
+                if name in ("ns", "ns_b"):
+                    a = np.asarray(ns, dtype=a.dtype)
+                if name == "jlist":
+                    a = np.arange(2, 2 + a.size, dtype=a.dtype)
+                var = fout.createVariable(name, a.dtype, tuple(dims))
+                var[...] = a
+                out[name] = a
+        return out
+
+    d = {}
+    # VMEC: 9 of the surfaces, poloidal modes up to 3 and toroidal up to 2
+    src = os.path.join(data, "wout_NCSX.nc")
+    with Dataset(src) as f:
+        ns = int(f.variables["ns"][:])
+        sel = lambda m, n, nfp: np.nonzero((np.abs(m) <= 3) & (np.abs(n) <= 2 * nfp))[0]
+        nfp = int(f.variables["nfp"][:])
+        modes = {
+            "mn_mode": sel(f.variables["xm"][:], f.variables["xn"][:], nfp),
+            "mn_mode_nyq": sel(f.variables["xm_nyq"][:], f.variables["xn_nyq"][:], nfp),
+        }
+    radial = {"radius": np.linspace(0, ns - 1, 9).round().astype(int)}
+    names = ["ns", "nfp", "Aminor_p", "Rmajor_p", "gmnc", "bmnc", "bsupumnc", "bsupvmnc",
+             "bsubumnc", "bsubvmnc", "rmnc", "zmns", "iotaf", "phi", "xm", "xn", "xm_nyq", "xn_nyq"]
+    raw = cut(src, os.path.join(HERE, "tiny_wout.nc"), radial, modes, names, 9)
+    d.update({"vmec_" + k: A(v) for k, v in raw.items()})
+    for i, (rho, nt, nz) in enumerate(((0.5, 7, 9), (0.83, 6, 8))):
+        store(f"vmec{i}_", Field.from_vmec(os.path.join(HERE, "tiny_wout.nc"), rho, nt, nz))
+    d["vmec_cases"] = A([(0.5, 7, 9), (0.83, 6, 8)])
+
+    # BOOZ_XFORM
+    src = os.path.join(data, "boozmn_wout_NCSX.nc")
+    with Dataset(src) as f:
+        nfp = int(f.variables["nfp_b"][:])
+        m, n = f.variables["ixm_b"][:], f.variables["ixn_b"][:]
+        keep = np.nonzero((np.abs(m) <= 3) & (np.abs(n) <= 2 * nfp))[0]
+        modes = {f.variables["ixm_b"].dimensions[0]: keep, f.variables["bmnc_b"].dimensions[1]: keep}
+        nsurf = f.variables["bmnc_b"].shape[0]
+        nsb = int(f.variables["ns_b"][:])
+        rdim_spec = f.variables["bmnc_b"].dimensions[0]
+        rdim_prof = f.variables["iota_b"].dimensions[0]
+    radial = {rdim_spec: np.arange(8), rdim_prof: np.arange(9)}
+    names = ["lasym__logical__", "ns_b", "nfp_b", "aspect_b", "bmnc_b", "gmn_b", "rmnc_b", "zmns_b",
+             "pmns_b", "iota_b", "buco_b", "bvco_b", "jlist", "phi_b", "ixm_b", "ixn_b"]
+    raw = cut(src, os.path.join(HERE, "tiny_boozmn.nc"), radial, modes, names, 9)
+    d.update({"booz_" + k: A(v) for k, v in raw.items()})
+    for i, (rho, nt, nz, cutoff) in enumerate(((0.5, 7, 9, 0.0), (0.7, 6, 8, 1e-3))):
+        store(f"booz{i}_", Field.from_booz_xform(os.path.join(HERE, "tiny_boozmn.nc"), rho, nt, nz, cutoff=cutoff))
+    d["booz_cases"] = A([(0.5, 7, 9, 0.0), (0.7, 6, 8, 1e-3)])
+
+    # IPP bc: four surfaces, the same low modes
+    lines = open(os.path.join(data, "NCSX.bc")).readlines()
+    head = [i for i, l in enumerate(lines) if l.replace(" ", "").startswith("siota")]
+    pre, blocks = lines[: head[0]], [lines[a:b] for a, b in zip(head, head[1:] + [len(lines)])]
+    pick = [blocks[i] for i in np.linspace(len(blocks) // 5, 4 * len(blocks) // 5, 4).round().astype(int)]
+    out = []
+    for l in pre:
+        if not l.startswith("CC") and not l.strip().startswith("m0b"):
+            v = l.split()
+            v[0], v[1], v[2] = "3", "2", "4"
+            l = " " + "  ".join(v) + "\n"
+        out.append(l)
+    for b in pick:
+        out += b[:4]
+        for l in b[4:]:
+            v = l.split()
+            if len(v) >= 6 and abs(int(v[0])) <= 3 and abs(int(v[1])) <= 2:
+                out.append(l)
+    with open(os.path.join(HERE, "tiny.bc"), "w") as f:
+        f.writelines(out)
+    for i, (rho, nt, nz, cutoff) in enumerate(((0.6, 7, 9, 0.0), (0.75, 6, 8, 1e-3))):
+        store(f"bc{i}_", Field.from_ipp_bc(os.path.join(HERE, "tiny.bc"), rho, nt, nz, cutoff=cutoff))
+    d["bc_cases"] = A([(0.6, 7, 9, 0.0), (0.75, 6, 8, 1e-3)])
+    save("loaders", d)
+    for name in ("tiny_wout.nc", "tiny_boozmn.nc", "tiny.bc"):
+        print(f"   {name}: {os.path.getsize(os.path.join(HERE, name)) / 1e3:.0f} kB")
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
     for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
-                 mdke, resample, krylov, multigrid_mdke, monkes_w7x, multigrid_dke):
+                 mdke, resample, krylov, multigrid_mdke, monkes_w7x, multigrid_dke, sfincs_ncsx, fluid_dke, roots, ambipolar, loaders):
         if not ONLY or case.__name__ in ONLY:
             case()

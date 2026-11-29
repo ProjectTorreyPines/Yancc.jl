@@ -16,6 +16,7 @@ include("finite_diff.jl")
 include("velocity_grids.jl")
 include("species.jl")
 include("field.jl")
+include("field_loaders.jl")
 include("rosenbluth.jl")
 include("collisions.jl")
 include("trajectories.jl")
@@ -32,7 +33,10 @@ include("multigrid/smoothers.jl")
 include("multigrid/cycle.jl")
 include("solve_mdke.jl")
 include("dke_blocks.jl")
+include("fluid.jl")
 include("solve_dke.jl")
+include("root.jl")
+include("solve_ambipolar.jl")
 include("solve_tokamak.jl")
 include("batch/backend.jl")
 include("batch/batched_operator.jl")
@@ -44,12 +48,12 @@ include("batch/solve_batch.jl")
 
 export Species, Electron, Hydrogen, Deuterium, Tritium, Helium4
 export LocalMaxwellian, from_scale_lengths
-export Field, field_from_boozer, flux_surface_average
+export Field, field_from_boozer, flux_surface_average, field_from_vmec, field_from_booz_xform, field_from_bc
 export MaxwellSpeedGrid, UniformPitchAngleGrid
 export DKEOperator, DKESolution, solve_dke_reference, conductive_heat_flux
 export solve_dke_tokamak, solve_dke_tokamak!, TokamakPreconditioner, TokamakCache
 export solve_dke_tokamak_batch
 export MDKEOperator, MDKESolution, solve_mdke_reference, monoenergetic_coefficients, solve_mdke
-export solve_dke
+export solve_dke, solve_dke_ambipolar
 
 end
