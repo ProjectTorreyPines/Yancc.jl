@@ -528,10 +528,89 @@ def krylov():
     d["b2"] = b2
     save("krylov", d)
 
+# ---------------------------------------------------------------------- multigrid
+def multigrid_mdke():
+    from yancc._multigrid import get_grid_resolutions
+    from yancc._preconditioner import MDKEPreconditioner
+    from yancc._smoothers import optimal_smoothing_parameter_3d
+    from yancc.solve import solve_mdke
+
+    d = {}
+    # level resolutions: rows of (ns, nx, na, nt, nz, coarse_N, max_grids, factor)
+    cases = [
+        (1, 1, 65, 17, 33, 1000, 0, 0), (1, 1, 73, 17, 37, 8000, 0, 0),
+        (1, 1, 101, 17, 33, 8000, 0, 0), (1, 1, 25, 11, 13, 125, 0, 0),
+        (2, 6, 62, 16, 30, 2000, 3, 0), (1, 6, 61, 15, 31, 2000, 3, 0),
+        (2, 6, 61, 25, 49, 8000, 0, 0), (3, 6, 65, 41, 1, 8000, 0, 0),
+        (1, 1, 65, 41, 1, 300, 0, 0), (1, 1, 129, 33, 65, 8000, 0, 2.5),
+        (1, 1, 129, 33, 65, 8000, 2, 0), (1, 1, 9, 5, 7, 8000, 0, 0),
+        (2, 12, 61, 15, 31, 8000, 0, 3.0), (1, 1, 201, 9, 9, 500, 0, 0),
+    ]
+    d["res_cases"] = A(cases)
+    for i, (ns, nx, na, nt, nz, cN, mg, cf) in enumerate(cases):
+        mins = (5, 5, 1 if nz == 1 else 5)
+        r = get_grid_resolutions(
+            ns, nx, na, nt, nz, coarse_N=cN, min_na=mins[0], min_nt=mins[1],
+            min_nz=mins[2], max_grids=mg or None, coarsening_factor=cf or None,
+        )
+        d[f"res_{i}"] = A(r)
+    nus = [1e-7, 1e-5, 3e-4, 1e-2, 0.5, 30.0, 1e3]
+    d["weight_nu"] = A(nus)
+    for p1 in ("2d", "4d"):
+        for ax in "atz":
+            d[f"weight_{p1}_{ax}"] = A(
+                [optimal_smoothing_parameter_3d(p1, 2, nu, ax) for nu in nus]
+            )
+
+    field = stellarator_field(nt=11, nz=13)
+    na = 25
+    pg = UniformPitchAngleGrid(na)
+    erhohat = 0.3 * float(
+        np.max(np.abs(field.B_sup_t / field.Bmag))
+        / np.max(np.abs(field.B_sub_z / field.B2mag_fsa / field.sqrtg))
+    )
+    d.update(field_data(field))
+    for tag, er, nu in (("a", 0.0, 1e-2), ("b", erhohat, 1e-4)):
+        M = MDKEPreconditioner(field, pg, er, nu, coarse_N=125)
+        res = [
+            (o.pitchgrid.nalpha, o.field.ntheta, o.field.nzeta) for o in M.operators
+        ]
+        print("   mdke multigrid levels", res)
+        d[tag + "_params"] = A([na, er, nu])
+        d[tag + "_levels"] = A(res)
+        for k, P in enumerate(M.prolongations):
+            d[f"{tag}_Pa_{k}"], d[f"{tag}_Pt_{k}"] = A(P.P_xi), A(P.P_theta)
+            d[f"{tag}_Pz_{k}"] = A(P.P_zeta)
+            nc, nf = P.in_size(), P.out_size()
+            d[f"{tag}_prolong_{k}"] = A(P.mv(jnp.asarray(test_vector(nc))))
+            d[f"{tag}_restrict_{k}"] = A(
+                M.restrictions[k].mv(jnp.asarray(test_vector(nf)))
+            )
+        for k, group in enumerate(M.smoothers):
+            n = M.operators[k].in_size()
+            x = jnp.asarray(test_vector(n))
+            for S in group:
+                d[f"{tag}_smooth_{k}_{S.axorder[-1] if S.axorder != 'plane' else 'plane'}"] = A(S.mv(x))
+                d[f"{tag}_weight_{k}_{S.axorder[-1] if S.axorder != 'plane' else 'plane'}"] = A(S.weight)
+        n0 = M.operators[0].in_size()
+        d[tag + "_coarse"] = A(M.coarse_opinv.mv(jnp.asarray(test_vector(n0))))
+        nf = M.operators[-1].in_size()
+        d[tag + "_cycle"] = A(M.mv(jnp.asarray(test_vector(nf))))
+        Mv = MDKEPreconditioner(field, pg, er, nu, coarse_N=125, cycle_index=1, v1=1, v2=2)
+        d[tag + "_vcycle"] = A(Mv.mv(jnp.asarray(test_vector(nf))))
+        sol, info = solve_mdke(
+            field, pg, er, nu, multigrid_options=dict(coarse_N=125), rtol=1e-9
+        )
+        print(f"   solve_mdke {tag}: nmv={int(info['nmv1'])},{int(info['nmv2'])} "
+              f"res={float(info['res1']):.1e},{float(info['res2']):.1e}")
+        d[tag + "_info"] = A([info["nmv1"], info["nmv2"], info["res1"], info["res2"]])
+        d[tag + "_Dij"] = A(sol.get("Dij"))
+    save("multigrid_mdke", d)
+
 
 if __name__ == "__main__":
     print("yancc", yancc.__version__, "jax", jax.__version__)
     for case in (grids, species_golden, collisions, dke3d, tokamak, dshape, production, sfincs_dshape,
-                 mdke, resample, krylov):
+                 mdke, resample, krylov, multigrid_mdke):
         if not ONLY or case.__name__ in ONLY:
             case()
