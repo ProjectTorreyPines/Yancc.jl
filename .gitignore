@@ -35,3 +35,4 @@ asd.jl
 
 # Ignore compiled object files
 *.o
+__pycache__/

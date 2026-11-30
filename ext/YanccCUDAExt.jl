@@ -29,6 +29,7 @@ end
 
 _to_device(::Val{:cuda}, A::Array{Float64}) = CuArray(A)
 _to_device(::Val{:cuda}, A::Array{Int}) = CuArray(A)
+_to_device(::Val{:cuda}, A::Array{ComplexF64}) = CuArray(A)
 _to_device(::Val{:cuda}, A::SparseMatrixCSC{Float64}) = cuSPARSE.CuSparseMatrixCSR(A)
 
 # Bytes of device memory per unknown of one case: the Krylov basis of a typical solve,

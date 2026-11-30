@@ -33,6 +33,7 @@ struct DKEOperator{T}
     trajectories::Trajectories{T}
     collisions::CollisionOperator{T}
     surface_weights::Matrix{Float64}
+    lnlambda::Union{Nothing,Real}
 end
 
 function DKEOperator(field::Field, pitchgrid::UniformPitchAngleGrid, speedgrid::MaxwellSpeedGrid,
@@ -49,7 +50,7 @@ function DKEOperator(field::Field, pitchgrid::UniformPitchAngleGrid, speedgrid::
     tr = Trajectories(field, pitchgrid, speedgrid, sp, T(Erho); p1, p1_theta, p1_zeta, p1_alpha)
     col = CollisionOperator(pitchgrid, speedgrid, sp; background=bg, nL, p2, lnlambda, weights=w[5:7], energy_exchange)
     dr = volume_element(field)
-    return DKEOperator{T}(field, pitchgrid, speedgrid, sp, bg, T(Erho), w, tr, col, dr ./ sum(dr))
+    return DKEOperator{T}(field, pitchgrid, speedgrid, sp, bg, T(Erho), w, tr, col, dr ./ sum(dr), lnlambda)
 end
 
 _convert_maxwellian(::Type{T}, s::LocalMaxwellian) where {T} =
@@ -72,7 +73,7 @@ function map_parameters(f, ::Type{S}, op::DKEOperator) where {S}
         Trajectories{S}(m(tr.wt), m(tr.wz), m(tr.wa), m(tr.wx), tr.has_speed, tr.Dt, tr.Dz, tr.Da, tr.Dx),
         CollisionOperator{S}(c.nL, c.weights, m(c.nus), c.D, m(c.CE), m(c.CD), m(c.GH), c.Txi, c.Txi_inv, m(c.exchange),
             m(c.Klocal), m(c.KGH), m(c.Kexchange)),
-        op.surface_weights)
+        op.surface_weights, op.lnlambda)
 end
 
 "Dimensions `(nalpha, ntheta, nzeta, nx, nspecies)` of the state."

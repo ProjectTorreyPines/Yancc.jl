@@ -125,3 +125,61 @@ else
         end
     end
 end
+
+# 3-D solves with the iteration on the device (src/multigrid/device.jl)
+if CUDA.functional()
+@testset "monoenergetic solve on the device" begin
+    d = golden("multigrid_mdke")
+    field = golden_field(d)
+    na, er, nu = d["b_params"]
+    pg = UniformPitchAngleGrid(Int(na))
+    dev = Val(:cuda)
+    M = Yancc.mdke_preconditioner(field, pg, er, nu; coarse_N=125)
+    Md = Yancc.to_device(dev, M)
+    op = MDKEOperator(field, pg, er, nu)
+    x = test_vector(prod(Yancc.state_size(op)))
+    xd = CUDA.CuArray(x)
+    @test Array(Yancc.apply!(similar(xd), Yancc.to_device(dev, op), xd)) ≈ Yancc.apply!(similar(x), op, x) rtol = 1e-10
+    for (S, Sd) in zip(M.levels[end].smoothers, Md.levels[end].smoothers)
+        @test Array(Yancc.smooth!(similar(xd), Sd, xd)) ≈ Yancc.smooth!(similar(x), S, x) rtol = 1e-10
+    end
+    @test Array(Yancc.precondition!(similar(xd), Md, xd)) ≈ Yancc.precondition!(similar(x), M, x) rtol = 1e-10
+    host = solve_mdke(field, pg, er, nu; multigrid=(; coarse_N=125), rtol=1e-9)
+    gpu = solve_mdke(field, pg, er, nu; multigrid=(; coarse_N=125), rtol=1e-9, device=:cuda)
+    @test gpu.iterations == host.iterations
+    @test monoenergetic_coefficients(gpu) ≈ monoenergetic_coefficients(host) rtol = 1e-10
+end
+
+@testset "drift kinetic solve on the device $tag" for tag in ("a", "c")
+    d = golden("multigrid_dke")
+    op, cN = golden_dke_case(d, tag)
+    dev = Val(:cuda)
+    P = Yancc.dke_preconditioner(op; coarse_N=cN)
+    Pd = Yancc.to_device(dev, P)
+    dims = Yancc.state_size(op)
+    x = test_vector(prod(dims))
+    xd = CUDA.CuArray(x)
+    @test Array(Yancc.apply!(similar(xd), Yancc.to_device(dev, op), xd)) ≈ Yancc.apply!(similar(x), op, x) rtol = 1e-10
+    for (S, Sd) in zip(P.multigrid.levels[end].smoothers, Pd.multigrid.levels[end].smoothers)
+        @test Array(Yancc.smooth!(similar(xd), Sd, xd)) ≈ Yancc.smooth!(similar(x), S, x) rtol = 1e-10
+    end
+    v = vcat(x, test_vector(2 * dims[5]) .* 1e-3)
+    vd = CUDA.CuArray(v)
+    @test Array(Yancc.precondition!(similar(vd), Pd, vd)) ≈ Yancc.precondition!(similar(v), P, v) rtol = 1e-9
+    host = solve_dke(op; EparB=0.05, multigrid=(; coarse_N=cN), rtol=1e-8)
+    gpu = solve_dke(op; EparB=0.05, multigrid=(; coarse_N=cN), rtol=1e-8, device=:cuda)
+    @test gpu.iterations == host.iterations
+    @test gpu.heat_flux ≈ host.heat_flux rtol = 1e-9
+    @test gpu.JparB ≈ host.JparB rtol = 1e-9
+end
+
+@testset "fluid correction with the iteration on the device" begin
+    d = golden("fluid_dke")
+    nx, na, Erho, cN = d["f_params"]
+    op = DKEOperator(golden_field(d), UniformPitchAngleGrid(Int(na)), MaxwellSpeedGrid(Int(nx)), golden_species(d, "f_"), Erho)
+    host = solve_dke(op; EparB=0.05, multigrid=(; coarse_N=Int(cN)))
+    gpu = solve_dke(op; EparB=0.05, multigrid=(; coarse_N=Int(cN)), device=:cuda)
+    @test isapprox(gpu.iterations, host.iterations; atol=3)
+    @test gpu.heat_flux ≈ host.heat_flux rtol = 1e-6
+end
+end

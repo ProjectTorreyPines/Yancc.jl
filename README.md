@@ -15,8 +15,8 @@ so that the model can be used inside the transport loop of
 [FUSE](https://github.com/ProjectTorreyPines/FUSE.jl). The original code
 ([repository](https://github.com/f0uriest/yancc),
 [documentation](https://yancc.readthedocs.io/)) remains the reference implementation:
-it is the one to use for stellarators, for differentiation, and for anything not listed as ported
-below.
+it is the one to use for reverse mode differentiation, for DESC and GVEC equilibria, and
+for anything not listed as ported below.
 
 If you use Yancc.jl, please cite their paper, see [Citation](#citation).
 
@@ -27,17 +27,17 @@ If you use Yancc.jl, please cite their paper, see [Citation](#citation).
 | Speed grid (Maxwell polynomials), pitch angle grid, finite difference stencils | yes |
 | Species, Maxwellians, collision frequencies, Coulomb logarithms | yes |
 | Field on a flux surface from arrays or Boozer spectra | yes |
-| Field loaders for VMEC, DESC, BOOZ_XFORM | no (pass the arrays) |
+| Field loaders | VMEC `wout`, BOOZ_XFORM (both with NCDatasets loaded) and IPP `.bc` files; not DESC or GVEC (pass the arrays) |
 | Drift kinetic operator: streaming, mirror force, E×B and speed terms | yes, 2-D and 3-D |
 | Fokker-Planck operator: pitch angle and energy scattering, field particle part with Rosenbluth potentials, background species | yes |
 | Sources, constraints, drive, fluxes, flows and bootstrap current | yes |
 | Dense reference solver | yes (`solve_dke_reference`), for small problems in 2-D and 3-D |
 | Solver for axisymmetric fields | yes (`solve_dke_tokamak`), specific to Yancc.jl, see below |
-| GCROT Krylov solver with geometric multigrid, for stellarators | not yet |
-| Monoenergetic equation and transport coefficients | not yet |
+| GCROT Krylov solver with geometric multigrid, for stellarators | yes (`solve_dke`), see [Stellarators](#stellarators) |
+| Monoenergetic equation and transport coefficients | yes (`solve_mdke`, `monoenergetic_coefficients`) |
 | Automatic differentiation | forward mode with ForwardDiff, with respect to the plasma profiles, see below |
 | GPU | batches of tokamak solves (`solve_dke_tokamak_batch`), specific to Yancc.jl, see below |
-| Ambipolar electric field | not yet |
+| Ambipolar electric field | yes (`solve_dke_ambipolar`) |
 
 ## Example
 
@@ -72,6 +72,105 @@ All fluxes are per unit of the radial label `ρ` of the field, and the profile g
 are derivatives in the same `ρ`; multiply by `dV/dρ` for the flow through the surface.
 `heat_flux` is the total energy flux, `conductive_heat_flux(op, sol)` subtracts the
 convective part.
+
+## Stellarators
+
+`solve_dke` solves on any field with the method of the Python code: GCROT(m,k)
+preconditioned by geometric multigrid in pitch angle and the two angles on the surface,
+with line, plane and Legendre subspace smoothers, a dense solve on the coarsest grid,
+and an exact solve for the fluid moments of collisional species. It follows the
+original closely enough to need the same number of operator applications case by case.
+
+```julia
+using Yancc, NCDatasets   # NCDatasets only for the VMEC and BOOZ_XFORM files
+
+field = field_from_vmec("wout_NCSX.nc", 0.5, 15, 31)    # rho, ntheta, nzeta
+# temperature [eV], density [m⁻³], dT/dρ, dn/dρ
+species = [LocalMaxwellian(Electron, 0.8e3, 1.5e20, -2e3 * field.a_minor, -0.4e20 * field.a_minor),
+           LocalMaxwellian(Hydrogen, 0.8e3, 1.5e20, -2e3 * field.a_minor, -0.4e20 * field.a_minor)]
+pitch, speed = UniformPitchAngleGrid(61), MaxwellSpeedGrid(6)
+
+Erho = -2e3                                              # -∂Φ/∂ρ [V]
+sol = solve_dke(DKEOperator(field, pitch, speed, species, Erho))
+sol.particle_flux, sol.heat_flux, sol.JparB
+
+# the radial electric fields at which the radial current vanishes
+Erhos, sols, info = solve_dke_ambipolar(field, pitch, speed, species, 3)
+
+# monoenergetic transport coefficients for E_ρ/v [V s/m] and ν/v [1/m]
+mono = solve_mdke(field, pitch, 0.0, 1e-2)
+D = monoenergetic_coefficients(mono; dkes=true)          # D[1,1], D[1,3], D[3,1], D[3,3]
+```
+
+Fields come from `field_from_vmec`, `field_from_booz_xform`, `field_from_bc`,
+`field_from_boozer` (from `|B|` on Boozer angles) or the `Field` constructor (from the
+components of `B` on any angles). The angles of every field are right handed with ζ
+increasing counter-clockwise seen from above; the loaders reverse the poloidal angle
+of the file where needed (`θ = -θ_VMEC` for the usual VMEC equilibrium).
+
+The options of the multigrid preconditioner are those of the Python code
+(`multigrid=(; coarse_N, max_grids, smooth_type, v1, v2, cycle_index, ...)`), see
+`dke_preconditioner` and `mdke_preconditioner`. `solve_dke` also runs axisymmetric
+fields (`nzeta = 1`), where `solve_dke_tokamak` is the faster choice.
+
+Checked against the Python code and its references (`test/test_multigrid*.jl`,
+`test/test_ambipolar.jl`, `test/test_loaders.jl`):
+
+| Case | Agreement |
+|---|---|
+| Level grids, interpolation, every smoother, coarse solve, one multigrid cycle, fluid correction | 10⁻⁸ or better with the Python code |
+| W7-X (EIM, s = 0.2), monoenergetic coefficients at 65 × 17 × 33, six (ν̂, Ê) | 10⁻¹³ with the Python code, same operator applications; 5 % with MONKES, as in yancc's tests |
+| NCSX at ρ = 0.5, one and two species, three electric fields, 61 × 15 × 31 × 6 | fluxes and flows 10⁻⁸ with the Python code, same operator applications (20 to 24); 5 % of the scan's mean with SFINCS, as in yancc's tests |
+| Ambipolar electric field of two small cases | roots within 0.2 % of the Python code |
+| VMEC, BOOZ_XFORM and `.bc` loaders | 10⁻¹⁰ with the Python loaders |
+
+**On a GPU.** With CUDA.jl loaded, `solve_dke(op; device=:cuda)` and
+`solve_mdke(...; device=:cuda)` run the Krylov iteration, the operator, the grid
+transfers and every smoother on the device; the preconditioner is set up on the host,
+where the dense solve on the coarsest grid and the fluid solve also stay. The result
+and the number of operator applications are those of the CPU solve.
+
+Times of one solve to `rtol = 1e-5`, on 32 threads of a 64 core node and with one A100
+added (`benchmark/stellarator.jl`):
+
+| Case | Grid (α × θ × ζ × x × species) | Applications | Setup | Solve, CPU | Solve, A100 |
+|---|---|---|---|---|---|
+| W7-X monoenergetic, two right-hand sides | 65 × 17 × 33 | 14 + 9 | 0.2 s | 4.7 s | 3.2 s |
+| | 129 × 33 × 65 | 20 + 10 | 1.0 s | 47 s | 14 s |
+| NCSX, one species | 61 × 15 × 31 × 6 × 1 | 21 | 4.7 s | 9.5 s | 1.9 s |
+| | 101 × 25 × 49 × 6 × 1 | 35 | 28 s | 58 s | 3.3 s |
+| NCSX, two species | 62 × 16 × 30 × 6 × 2 | 24 | 8.7 s | 21 s | 2.0 s |
+| | 101 × 25 × 49 × 6 × 2 | 40 | 56 s | 134 s | 5.0 s |
+
+The setup (line and plane factorisations, coarse matrix) runs on the host in both
+columns and dominates the GPU runs. `solve_dke_ambipolar` runs on the CPU.
+
+**Legendre moments as the coarse correction (experimental).** The coarse space of
+`solve_dke_tokamak`, the first Legendre moments in pitch angle at every point of the
+surface, speed and species, solved by a sparse LU, can replace the fluid solve:
+`solve_dke(op; multigrid=(; correction=:moments, moments=4))`. It is not the default.
+Operator applications to `rtol = 1e-5` for NCSX at 61 × 15 × 31 × 6, the density scaled
+to vary the collisionality (`benchmark/stellarator_coarse.jl`; setup + solve time for
+the default and for four moments):
+
+| Species, ν* | Multigrid + fluid (default) | Multigrid alone | 2 moments | 4 moments | 6 moments | Smoothers + 4 moments, no coarse grids |
+|---|---|---|---|---|---|---|
+| one, 5 × 10⁻⁴ | 49 (4 + 20 s) | 49 | 64 | 80 (11 + 42 s) | 55 | 85 |
+| one, 5 × 10⁻² | 21 (5 + 9 s) | 21 | 21 | 19 (11 + 9 s) | 17 | 37 |
+| one, 5 | 27 (8 + 16 s) | 27 | 16 | 11 (11 + 5 s) | 9 | 17 |
+| one, 5 × 10² | 60 (4 + 25 s) | no convergence | 7 | 6 (11 + 2 s) | 5 | 6 |
+| two, 10⁻³ | 60 (8 + 49 s) | 60 | 72 | 95 (60 + 111 s) | 71 | 94 |
+| two, 0.1 | 24 (8 + 18 s) | 24 | 22 | 20 (60 + 23 s) | 18 | 39 |
+| two, 13 | 42 (8 + 35 s) | 41 | 18 | 11 (60 + 12 s) | 9 | 17 |
+
+The moments take a half to a tenth of the applications of the fluid solve once ν* ≳ 1
+but up to 60 % more at low collisionality, and their factorisation costs more to
+set up and store (53 M nonzeros for one species and 238 M for two with four moments,
+against under 4 M for the fluid solve), so they pay only for collisional cases solved
+many times with one preconditioner. An odd number of moments is unreliable (three
+moments: 293 applications in the first row, no convergence in the fifth). In the
+two-species case at ν* ≈ 10³ every variant, the default included, stops at a relative
+residual of 10⁻⁴ where the iteration reaches its rounding floor; that case is open.
 
 ## Differences from the Python code
 
