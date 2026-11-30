@@ -14,13 +14,20 @@ module YanccCUDAExt
 
 using Yancc
 using CUDA
-using CUDA: cuBLAS, cuSPARSE
 using CUDSS
 using LinearAlgebra
 using SparseArrays
 
 import Yancc: _to_device, _default_batchsize, _batched_gemm!, _batched_inverse!, _factor_batch, _solve_batch!, _synchronize, _release,
     _default_coarse_solver, _default_plane_solver, _free!
+
+# CUDA.jl 6 names the library modules cuBLAS and cuSPARSE, CUDA.jl 5 CUBLAS and CUSPARSE.
+@static if isdefined(CUDA, :cuBLAS)
+    using CUDA: cuBLAS, cuSPARSE
+else
+    const cuBLAS = CUDA.CUBLAS
+    const cuSPARSE = CUDA.CUSPARSE
+end
 
 function __init__()
     Yancc._DEVICE_FUNCTIONAL[:cuda] = () -> CUDA.functional()
@@ -77,23 +84,25 @@ end
 # to rounding for the plane matrices, to about 1e-6 (1e-3 at worst) for ill conditioned
 # ones, which is enough inside a preconditioner. Single precision is not: it has given
 # NaN for plane matrices.
-struct CudssLUBatch{S}
+struct CudssLUBatch{S,R}
     solver::S
     m::Int
     nbatch::Int
+    refs::R   # the arrays of the matrix: cuDSS keeps their pointers, CUDSS.jl before 0.8 no reference
 end
 
 const REORDERING = Ref("algo3")   # approximate minimum degree: faster here than the default
 
 function _factor_batch(::Val{:cuda}, A::Yancc.UniformSparseBatch{<:CuMatrix{Float64}})
     nbatch = length(A)
-    solver = CudssSolver(CuVector{Cint}(A.rowptr), CuVector{Cint}(A.colval), vec(A.nzval), "G", 'F')
+    refs = (CuVector{Cint}(A.rowptr), CuVector{Cint}(A.colval), vec(A.nzval))
+    solver = CudssSolver(refs..., "G", 'F')
     nbatch > 1 && cudss_set(solver, "ubatch_size", nbatch)
     cudss_set(solver, "reordering_alg", REORDERING[])
     x, b = CudssMatrix(Float64, A.m; nbatch), CudssMatrix(Float64, A.m; nbatch)
     cudss("analysis", solver, x, b; asynchronous=false)
     cudss("factorization", solver, x, b; asynchronous=false)
-    return CudssLUBatch(solver, A.m, nbatch)
+    return CudssLUBatch(solver, A.m, nbatch, refs)
 end
 
 _free!(F::CudssLUBatch) = (finalize(F.solver.data); nothing)   # the factors live in cuDSS's data

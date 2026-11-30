@@ -1,6 +1,6 @@
 name = "Yancc"
 uuid = "e33992e4-cc39-4722-8100-d5327085430f"
-version = "0.1.0"
+version = "0.2.1"
 authors = ["Tom Neiser <neisert@fusion.gat.com>"]
 
 [deps]
@@ -20,8 +20,8 @@ YanccForwardDiffExt = "ForwardDiff"
 YanccNCDatasetsExt = "NCDatasets"
 
 [compat]
-CUDA = "6"
-CUDSS = "0.8"
+CUDA = "5.8.5, 6"
+CUDSS = "0.6, 0.8"
 ForwardDiff = "0.10, 1"
 LinearAlgebra = "1"
 NCDatasets = "0.14"
