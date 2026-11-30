@@ -42,7 +42,7 @@ function MDKEOperator(field::Field, pitchgrid::UniformPitchAngleGrid, erhohat::R
     p1::AbstractString=DEFAULT_P1, p2::Integer=DEFAULT_P2, gauge::Bool=true)
 
     na, nt, nz = pitchgrid.nalpha, field.ntheta, field.nzeta
-    half = max(length(FD_COEFFS_1[p1]) ÷ 2, length(FD_COEFFS_2[p2]) ÷ 2)
+    half = max(length(fd_coefficients_1(p1)) ÷ 2, length(FD_COEFFS_2[p2]) ÷ 2)
     @assert na > half "nalpha must exceed $half for stencils $p1, $p2"
     @assert nt > half "ntheta must exceed $half for stencils $p1, $p2"
     @assert nz == 1 || nz > half "nzeta must be 1 or exceed $half for stencils $p1, $p2"

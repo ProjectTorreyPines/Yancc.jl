@@ -173,6 +173,40 @@ cases furthest from the one the preconditioner was built for take about twice th
 iterations; `groups` trades that against more setups. Cases of different density or
 temperature need a preconditioner each and are not batched.
 
+**Centred differences in the angles.** The centred stencil `"4z"` is more accurate than
+the upwind `"4d"` on the same grid, and the gain comes from the two angles on the
+surface, not from the pitch angle. The multigrid solver does not converge with it: it
+relies on the damping of grid scale oscillations that upwinding provides. A centred
+stencil with a fraction of the upwind one blended in, `"4z+0.25d"` (a quarter) or
+`"4z+0.1d"`, keeps enough of that damping for the preconditioner of the upwind
+operator, and most of the accuracy:
+
+```julia
+op = DKEOperator(field, pitch, speed, species, Erho; p1_theta="4z+0.1d", p1_zeta="4z+0.1d")
+sol = solve_dke(op)
+```
+
+NCSX at ρ = 0.5 and ν* ≈ 0.05, `rtol = 1e-7`: ion particle flux in 10¹⁹ m⁻³ s⁻¹ and
+operator applications (in brackets):
+
+| Grid (α × θ × ζ) | `"4d"` | `"4z+0.25d"` | `"4z+0.1d"` |
+|---|---|---|---|
+| one species, 61 × 15 × 31 | 1.821 (30) | 1.575 (39) | 1.503 (69) |
+| 81 × 19 × 39 | 1.496 (37) | 1.411 (50) | 1.383 (74) |
+| 101 × 25 × 49 | 1.382 (50) | 1.353 (73) | 1.344 (99) |
+| 141 × 35 × 69 | 1.342 (92) | | |
+| two species, 61 × 15 × 31 | 4.345 (35) | 4.122 (41) | 4.060 (74) |
+| 81 × 19 × 39 | 4.029 (42) | 3.965 (53) | 3.944 (79) |
+| 101 × 25 × 49 | 3.929 (58) | 3.913 (80) | 3.907 (110) |
+
+The blend reaches on one grid what the upwind stencil reaches on the next finer one or
+beyond, for 1.3 to 2 times the applications: with `"4z+0.1d"` the one-species flux at
+101 × 25 × 49 (160 s) is that of `"4d"` at 141 × 35 × 69 (490 s with setup). The
+error falls in proportion to the upwind fraction and the applications grow as it
+falls; with no upwinding at all the iteration fails. At ν* ≈ 5 × 10⁻⁴ the blend
+converges as well (135 applications against 97), but there the fluxes are not
+converged on these grids with any stencil. The defaults are unchanged (`"4d"`).
+
 **Legendre moments as the coarse correction (experimental).** The coarse space of
 `solve_dke_tokamak`, the first Legendre moments in pitch angle at every point of the
 surface, speed and species, solved by a sparse LU, can replace the fluid solve:

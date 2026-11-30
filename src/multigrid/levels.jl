@@ -1,7 +1,7 @@
 # Grid hierarchy of the geometric multigrid preconditioner (yancc/_multigrid.py).
 # Only the pitch angle and the two angles on the surface are coarsened.
 
-_stencil_reach(p1::AbstractString, p2::Integer) = max(length(FD_COEFFS_1[p1]) ÷ 2, length(FD_COEFFS_2[p2]) ÷ 2)
+_stencil_reach(p1::AbstractString, p2::Integer) = max(length(fd_coefficients_1(p1)) ÷ 2, length(FD_COEFFS_2[p2]) ÷ 2)
 
 # Shrink `sizes` so that their product drops by `ratio`, spread evenly in log space,
 # without taking any axis below its floor. An axis that would fall below its floor is

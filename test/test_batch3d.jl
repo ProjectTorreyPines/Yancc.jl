@@ -74,3 +74,19 @@ end
     @test_throws ArgumentError solve_dke_batch([ops[1], DKEOperator(field, grids..., denser, Erho)])
     @test_throws ArgumentError solve_dke_batch(ops; EparB=[0.0, 0.0])
 end
+
+@testset "centred stencils with a fraction of upwinding" begin
+    d = golden("multigrid_dke")
+    upwind, cN = golden_dke_case(d, "a")
+    blend, _ = golden_dke_case(d, "a"; p1_theta="4z+0.25d", p1_zeta="4z+0.25d")
+    a = solve_dke(upwind; multigrid=(; coarse_N=cN), rtol=1e-8)
+    b = solve_dke(blend; multigrid=(; coarse_N=cN), rtol=1e-8)
+    # the multigrid of the upwind operator still preconditions it
+    @test b.residual < 1e-8
+    @test b.iterations <= 2 * a.iterations
+    # the same equation: the answers differ by the truncation errors only
+    @test b.heat_flux ≈ a.heat_flux rtol = 0.2
+    @test !(b.heat_flux ≈ a.heat_flux)
+    generic = solve_dke(blend; multigrid=(; coarse_N=cN), rtol=1e-8, device=:generic)
+    @test generic.heat_flux ≈ b.heat_flux rtol = 1e-6
+end

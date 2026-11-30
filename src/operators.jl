@@ -17,6 +17,8 @@ Keywords:
   - `nL = 8`: Legendre modes of the Rosenbluth potentials
   - `p1 = "4d"`, `p2 = 4`: first derivative stencil and order of second derivatives;
     `p1_theta`, `p1_zeta`, `p1_alpha` override the stencil of one coordinate
+    (`"4z"` is centred; `"4z+0.25d"` is centred with a quarter of the upwind stencil,
+    see [`fd_coefficients_1`](@ref))
   - `lnlambda = nothing`: Coulomb logarithm (pairwise values when `nothing`)
   - `operator_weights`: factors on the terms `(dx/dt, dα/dt, dθ/dt, dζ/dt, C_L, C_E, C_F, Krook)`
   - `energy_exchange = false`: keep the flux surface averaged exchange of density and
