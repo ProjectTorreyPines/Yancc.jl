@@ -197,4 +197,14 @@ end
     @test all(isapprox(a.heat_flux, b.heat_flux; rtol=1e-8) for (a, b) in zip(gpu, host))
     @test all(isapprox(a.JparB, b.JparB; rtol=1e-8) for (a, b) in zip(gpu, host))
 end
+
+@testset "ambipolar electric field by batches on the device" begin
+    d = golden("ambipolar")
+    args = (golden_field(d), UniformPitchAngleGrid(15), MaxwellSpeedGrid(3), golden_species(d, "a_"), 3)
+    host, _, hinfo = solve_dke_ambipolar(args...; multigrid=(; coarse_N=750), scan=9)
+    gpu, sols, info = solve_dke_ambipolar(args...; multigrid=(; coarse_N=750), scan=9, device=:cuda)
+    @test gpu ≈ host rtol = 1e-6
+    @test all(abs.(info.residual) .< 1e-4)
+    @test length(sols) == length(gpu)
+end
 end

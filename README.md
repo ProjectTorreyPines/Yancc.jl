@@ -173,6 +173,22 @@ cases furthest from the one the preconditioner was built for take about twice th
 iterations; `groups` trades that against more setups. Cases of different density or
 temperature need a preconditioner each and are not batched.
 
+**Ambipolar electric field by batches.** `solve_dke_ambipolar(...; scan=8, device=:cuda)`
+replaces the Newton type search by batches: the radial current is evaluated at eight
+fields across the bounds at once, and every interval where it changes sign is narrowed
+by further batches (the secant estimate of the root and points spread over the
+interval) until the current is below `ftol`. NCSX at ρ = 0.5, bounds of ±2.6 kV,
+`ftol = 1e-4` (`benchmark/stellarator_ambipolar.jl`):
+
+| Case | Newton search, 32 threads | Batches of 8, A100 | Batches of 16 | Root |
+|---|---|---|---|---|
+| one species, 61 × 15 × 31 × 6 | 354 s (230 s with `reuse_preconditioner`) | 25 s | 30 s | -1012.7 V in both |
+| two species, 62 × 16 × 30 × 6 | 649 s | 44 s | 58 s | -967.0 V in both |
+
+The roots of the two searches agree to 0.1 V. The batched search finds the roots that
+its first scan separates: two roots between neighbouring points of the scan are missed,
+which a larger `scan` guards against at little cost.
+
 **Centred differences in the angles.** The centred stencil `"4z"` is more accurate than
 the upwind `"4d"` on the same grid, and the gain comes from the two angles on the
 surface, not from the pitch angle. The multigrid solver does not converge with it: it
