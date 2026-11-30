@@ -102,16 +102,24 @@ Keywords:
 - `fluid_correction = true`: solve exactly for the density, energy and parallel flow
   of the collisional species, see [`FluidCorrection`](@ref); `fluid_weights` overrides
   the weight of each species.
+- `correction = :fluid`: experimental, `:moments` replaces the fluid correction by an
+  exact solve for the first `moments` Legendre moments at every speed
+  ([`MomentCorrection`](@ref)); with `smooth_only = true` the coarser grids are dropped
+  and the multigrid cycle reduces to the smoothers of the finest grid.
 """
 function dke_preconditioner(op::DKEOperator{Float64}; p1::AbstractString=DEFAULT_P1_MULTIGRID,
     p2::Integer=DEFAULT_P2_MULTIGRID, coarse_N::Integer=8000, max_grids=nothing, coarsening_factor=nothing,
     resolutions=nothing, min_na=nothing, min_nt=nothing, min_nz=nothing,
     smooth_type::AbstractString="plane,s,x,a,l01t,l01z", smooth_weights=nothing, v1::Integer=3, v2::Integer=3,
-    cycle_index::Integer=1, coarse_weight::Real=1.0, fluid_correction::Bool=true, fluid_weights=nothing)
+    cycle_index::Integer=1, coarse_weight::Real=1.0, fluid_correction::Bool=true, fluid_weights=nothing,
+    correction::Symbol=:fluid, moments::Integer=4, smooth_only::Bool=false)
 
     na, nt, nz, nx, ns = state_size(op)
     min_n = _stencil_reach(p1, p2) + 1
-    if resolutions === nothing
+    correction in (:fluid, :moments, :none) || throw(ArgumentError("correction must be :fluid, :moments or :none"))
+    if smooth_only
+        resolutions = [(na, nt, nz)]
+    elseif resolutions === nothing
         resolutions = grid_resolutions(na, nt, nz; prefix=nx * ns, coarse_N, min_na=something(min_na, min_n),
             min_nt=something(min_nt, min_n), min_nz=something(min_nz, nz == 1 ? 1 : min_n), max_grids, coarsening_factor)
     end
@@ -126,7 +134,7 @@ function dke_preconditioner(op::DKEOperator{Float64}; p1::AbstractString=DEFAULT
         lop = level_operator(op, fields[k], grids[k]; p1, p2)
         dims = state_size(lop)
         smoothers = Any[]
-        if k > 1
+        if k > 1 || smooth_only
             tr, w = lop.trajectories, lop.weights
             for tok in tokens
                 wt = weight_of(tok)
@@ -149,12 +157,18 @@ function dke_preconditioner(op::DKEOperator{Float64}; p1::AbstractString=DEFAULT
         transfer = k == 1 ? nothing : Prolongation(fields[k-1], fields[k], grids[k-1], grids[k])
         push!(levels, MultigridLevel(lop, smoothers, transfer, dims))
     end
-    coarse = DenseLUInverse(_shifted_matrix(levels[1].op))
+    coarse = smooth_only ? nothing : DenseLUInverse(_shifted_matrix(levels[1].op))
     mg = Multigrid(levels, coarse; cycle_index, v1, v2, coarse_weight)
     border = DKEBorder(op)
     B, Cm = border_matrices(op, border)
     fw = fluid_weights === nothing ? Yancc.fluid_weights(op) : Float64.(fluid_weights)
-    fluid = fluid_correction && any(!iszero, fw) ? FluidCorrection(op, border; weights=fw) : nothing
+    fluid = if correction == :moments
+        MomentCorrection(op, border; moments)
+    elseif correction == :fluid && fluid_correction && any(!iszero, fw)
+        FluidCorrection(op, border; weights=fw)
+    else
+        nothing
+    end
     return DKEPreconditioner(mg, B, Cm, pinv(Cm * B), op, border, fluid)
 end
 
@@ -220,8 +234,7 @@ _needs_flexible(P) = true
 
 # solve the bordered system; returns the solution vector and the solver information
 function _solve_dke(op::DKEOperator{Float64}, EparB::Real, preconditioner; rtol, atol, m, k, maxiter, guess, recycle,
-    entropy_norm::Bool, verbose::Bool, flexible::Bool=false, rhs=nothing)
-    border = DKEBorder(op)
+    entropy_norm::Bool, verbose::Bool, flexible::Bool=false, rhs=nothing, device=nothing)
     N = prod(state_size(op))
     if rhs === nothing
         b = zeros(system_size(op))
@@ -230,15 +243,34 @@ function _solve_dke(op::DKEOperator{Float64}, EparB::Real, preconditioner; rtol,
         b = rhs
     end
     x = guess === nothing ? zeros(length(b)) : copy(guess)
-    A!(y, v) = apply_bordered!(y, op, border, v)
-    M!(z, r) = precondition!(z, preconditioner, r)
     weights = entropy_norm ? _entropy_weights(op) : nothing
-    U, C = recycle === nothing ? (nothing, nothing) : recycle
-    _, info = gcrotmk!(x, A!, b, M!; rtol, atol, m, k, maxiter, flexible, weights, residual_floor=_rounding_scale(op),
-        U, C, verbose)
     bnorm = weights === nothing ? norm(b) : sqrt(sum(weights .* abs2.(b)))
+    U, C = recycle === nothing ? (nothing, nothing) : recycle
+    floor = _rounding_scale(op)
+    if device === nothing
+        border = DKEBorder(op)
+        A! = (y, v) -> apply_bordered!(y, op, border, v)
+        M! = (z, r) -> precondition!(z, preconditioner, r)
+        _, info = gcrotmk!(x, A!, b, M!; rtol, atol, m, k, maxiter, flexible, weights, residual_floor=floor, U, C, verbose)
+    else
+        # the same iteration with every vector on the device
+        P = preconditioner::DeviceDKEPreconditioner
+        up(a) = a === nothing ? nothing : _to_device(device, a)
+        system = DeviceBorderedDKE(to_device(device, op), P.B, P.C, N)
+        A! = (y, v) -> apply!(y, system, v)
+        M! = (z, r) -> precondition!(z, P, r)
+        xd = up(x)
+        _, info = gcrotmk!(xd, A!, up(b), M!; rtol, atol, m, k, maxiter, flexible, weights=up(weights), residual_floor=up(floor),
+            U=up(U), C=up(C), verbose)
+        x = Array(xd)
+        info = merge(info, (; U=Array(info.U), C=Array(info.C)))
+    end
     return x, merge(info, (; relative_residual=info.residual / bnorm))
 end
+
+# `nothing` for the host solver, otherwise the tag of the device the generic solver
+# runs on (`:generic` runs it on host arrays)
+_device_tag(device::Symbol) = device == :cpu ? nothing : device == :generic ? Val(:cpu) : _pick_device(device)
 
 """
     solve_dke(op; EparB=0, kw...)
@@ -259,6 +291,9 @@ Keywords:
   rebuilding the update with one more application of the preconditioner. On by default
   when the fluid correction is active: its output is large and nearly cancels in the
   residual, so the rebuilt update is not accurate enough to converge to tight tolerances.
+- `device = :cpu`: `:cuda` runs the iteration on an NVIDIA GPU (after `using CUDA,
+  CUDSS`): the operator, the smoothers and the Krylov vectors live on the device, the
+  coarsest grid and the fluid correction are solved on the host.
 - `verbose`.
 
 `sol.iterations` is the number of operator applications and `sol.residual` the final
@@ -266,10 +301,12 @@ relative residual.
 """
 function solve_dke(op::DKEOperator{Float64}; EparB::Real=0.0, rtol::Real=1e-5, atol::Real=0.0, m::Integer=150,
     k::Integer=10, maxiter::Integer=10, multigrid=(;), preconditioner=nothing, entropy_norm::Bool=true,
-    flexible::Union{Nothing,Bool}=nothing, verbose::Bool=false)
+    flexible::Union{Nothing,Bool}=nothing, device::Symbol=:cpu, verbose::Bool=false)
+    dev = _device_tag(device)
     P = preconditioner === nothing ? dke_preconditioner(op; multigrid...) : preconditioner
+    dev === nothing || P isa DeviceDKEPreconditioner || (P = to_device(dev, P))
     x, info = _solve_dke(op, EparB, P; rtol, atol, m, k, maxiter, guess=nothing, recycle=nothing, entropy_norm, verbose,
-        flexible=something(flexible, _needs_flexible(P)))
+        flexible=something(flexible, _needs_flexible(P)), device=dev)
     info.converged || @warn "solve_dke did not converge" residual = info.relative_residual
     return DKESolution(op, x; iterations=info.nmv, residual=info.relative_residual)
 end

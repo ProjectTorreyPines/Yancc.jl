@@ -39,11 +39,23 @@ Multigrid(levels, coarse_inverse; cycle_index::Integer=1, v1::Integer=1, v2::Int
 
 # x ≈ A_k⁻¹ rhs on level k, starting from zero
 function _cycle!(x::AbstractVector, mg::Multigrid, k::Int, rhs::AbstractVector)
-    if k == 1
+    if k == 1 && mg.coarse_inverse !== nothing
         x .= mg.coarse_inverse \ rhs
         return x
     end
     L = mg.levels[k]
+    if k == 1
+        # no coarser grid and no direct solve: the smoothers alone
+        fill!(x, 0)
+        L.r .= rhs
+        for _ in 1:(abs(mg.v1)+abs(mg.v2)), S in L.smoothers
+            smooth!(L.dx, S, L.r)
+            x .+= L.dx
+            apply!(L.Ax, L.op, x)
+            L.r .= rhs .- L.Ax
+        end
+        return x
+    end
     below = mg.levels[k-1]
     nlev = length(mg.levels)
     # non-positive counts mean more smoothing on coarser levels
@@ -77,7 +89,7 @@ One multigrid cycle for `A z = r` from a zero initial guess.
 function precondition!(z::AbstractVector, mg::Multigrid, r::AbstractVector)
     k = length(mg.levels)
     # the cycle works in the level's own vectors; r may alias nothing there
-    out = _cycle!(k == 1 ? z : mg.levels[k].x, mg, k, r)
+    out = _cycle!(k == 1 && mg.coarse_inverse !== nothing ? z : mg.levels[k].x, mg, k, r)
     out === z || (z .= out)
     return z
 end

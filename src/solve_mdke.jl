@@ -76,6 +76,7 @@ Keywords:
 - `multigrid`: named tuple of options for [`mdke_preconditioner`](@ref).
 - `preconditioner`: one built earlier for the same case.
 - `guess`: an earlier solution to start from.
+- `device = :cpu`: `:cuda` runs the iteration on an NVIDIA GPU (after `using CUDA, CUDSS`).
 - `verbose`.
 
 `sol.iterations` holds the number of operator applications of the two linear solves.
@@ -83,21 +84,25 @@ Keywords:
 function solve_mdke(field::Field, pitchgrid::UniformPitchAngleGrid, erhohat::Real, nuhat::Real;
     p1::AbstractString=DEFAULT_P1, p2::Integer=DEFAULT_P2, rtol::Real=1e-5, atol::Real=0.0, m::Integer=150,
     k::Integer=10, maxiter::Integer=10, multigrid=(;), preconditioner=nothing,
-    guess::Union{Nothing,MDKESolution}=nothing, verbose::Bool=false)
+    guess::Union{Nothing,MDKESolution}=nothing, device::Symbol=:cpu, verbose::Bool=false)
 
     M = preconditioner === nothing ? mdke_preconditioner(field, pitchgrid, erhohat, nuhat; multigrid...) : preconditioner
     op = MDKEOperator(field, pitchgrid, erhohat, nuhat; p1, p2, gauge=true)
     rhs = mdke_rhs(field, pitchgrid)
     dims = state_size(op)
     f = zeros(size(rhs))
-    A!(y, x) = apply!(y, op, x)
-    M!(z, r) = precondition!(z, M, r)
+    dev = _device_tag(device)
+    Aop, Mop = dev === nothing ? (op, M) : (to_device(dev, op), M isa DeviceMultigrid ? M : to_device(dev, M))
+    up(a) = dev === nothing ? a : _to_device(dev, a)
+    A!(y, x) = apply!(y, Aop, x)
+    M!(z, r) = precondition!(z, Mop, r)
     nmv, res = Int[], Float64[]
     for j in (1, 3)
         b = vec(rhs[:, :, :, j])
-        x = guess === nothing ? zeros(length(b)) : vec(guess.f[:, :, :, j])
-        _, info = gcrotmk!(x, A!, b, M!; rtol, atol, m, k, maxiter, flexible=false, verbose)
+        xd = up(guess === nothing ? zeros(length(b)) : vec(guess.f[:, :, :, j]))
+        _, info = gcrotmk!(xd, A!, up(b), M!; rtol, atol, m, k, maxiter, flexible=false, verbose)
         info.converged || @warn "solve_mdke: drive $j did not converge" residual = info.residual / norm(b)
+        x = Array(xd)
         f[:, :, :, j] .= reshape(x, dims)
         push!(nmv, info.nmv)
         push!(res, info.residual / norm(b))

@@ -10,6 +10,9 @@
 
 _host(a::Array) = a
 _host(a) = Array(a)
+# a small host vector next to the arrays of `ref`
+_beside(ref::Array, y::Array) = y
+_beside(ref, y::AbstractArray) = copyto!(similar(ref, size(y)...), y)
 
 # orthogonalize w against the first k columns of Q (classical Gram-Schmidt, twice)
 function _cgs2!(w::AbstractVector, Q::AbstractMatrix, k::Integer, h::AbstractVector)
@@ -69,9 +72,9 @@ function _fgmres_projected(A!, M!, v0::AbstractVector{T}, C::AbstractMatrix, lc:
     solve_y(j) = j == 0 ? zeros(T, 0) : UpperTriangular(R[1:j, 1:j]) \ beta[1:j]
     function increment!(dx, y, j)
         if flexible
-            mul!(dx, view(Z, :, 1:j), y)
+            mul!(dx, view(Z, :, 1:j), _beside(dx, y))
         else
-            mul!(w, view(V, :, 1:j), y)
+            mul!(w, view(V, :, 1:j), _beside(dx, y))
             M!(dx, w)
         end
         return dx
@@ -143,7 +146,7 @@ function _recycle_init(U0::AbstractMatrix, C0::AbstractMatrix, k::Int)
         Rinv = inv(UpperTriangular(Rf[1:rank, 1:rank]))
         Mx = zeros(eltype(Rf), lc0, rank)
         Mx[F.p[1:rank], :] .= Rinv
-        Mdev = copyto!(similar(U0, lc0, rank), Mx)
+        Mdev = _beside(U0, Mx)
         mul!(view(U, :, 1:rank), U0, Mdev)
         mul!(view(C, :, 1:rank), C0, Mdev)
     end
@@ -255,9 +258,9 @@ function gcrotmk!(x::AbstractVector{T}, A!, b::AbstractVector, M! = nothing; rto
         u .= dx .* beta
         if j > 0
             By = B[:, 1:j] * y
-            mul!(u, Um, copyto!(similar(bw, length(By)), By), -1, true)
+            mul!(u, Um, _beside(u, By), -1, true)
             Hy = H[1:(j+1), 1:j] * y
-            mul!(c, view(V, :, 1:(j+1)), copyto!(similar(bw, length(Hy)), Hy))
+            mul!(c, view(V, :, 1:(j+1)), _beside(c, Hy))
         else
             fill!(c, 0)
         end

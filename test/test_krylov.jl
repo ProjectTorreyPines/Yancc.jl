@@ -41,7 +41,7 @@
         # C is recomputed when only U is given
         x2, info2 = Yancc.gcrotmk!(copy(x0), A!, d["b2"], M; U=info0.U, kw...)
         @test relerr(x2, x) < 1e-8
-        @test info2.nmv == info.nmv + size(info0.U, 2)
+        @test info2.nmv == info.nmv + count(!iszero, eachcol(info0.U))   # unused columns are skipped
     end
     # exact solution as the initial guess, zero right hand side
     x, info = Yancc.gcrotmk!(Amat \ b, A!, b; rtol=1e-8)
