@@ -20,8 +20,8 @@ YanccForwardDiffExt = "ForwardDiff"
 YanccNCDatasetsExt = "NCDatasets"
 
 [compat]
-CUDA = "6"
-CUDSS = "0.8"
+CUDA = "5.8.5, 6"
+CUDSS = "0.6, 0.8"
 ForwardDiff = "0.10, 1"
 LinearAlgebra = "1"
 NCDatasets = "0.14"
