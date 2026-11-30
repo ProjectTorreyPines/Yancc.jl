@@ -45,6 +45,7 @@ include("moment_correction.jl")
 include("solve_mdke.jl")
 include("solve_dke.jl")
 include("multigrid/device.jl")
+include("solve_dke_batch.jl")
 include("root.jl")
 include("solve_ambipolar.jl")
 
@@ -56,6 +57,6 @@ export DKEOperator, DKESolution, solve_dke_reference, conductive_heat_flux
 export solve_dke_tokamak, solve_dke_tokamak!, TokamakPreconditioner, TokamakCache
 export solve_dke_tokamak_batch
 export MDKEOperator, MDKESolution, solve_mdke_reference, monoenergetic_coefficients, solve_mdke
-export solve_dke, solve_dke_ambipolar
+export solve_dke, solve_dke_batch, solve_dke_ambipolar
 
 end

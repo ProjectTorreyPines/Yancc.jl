@@ -18,6 +18,7 @@ include(joinpath(@__DIR__, "golden", "layout.jl"))
     include("test_multigrid_dke.jl")
     include("test_ambipolar.jl")
     include("test_device.jl")
+    include("test_batch3d.jl")
     include("test_moments.jl")
     # opt-in: needs an environment with NCDatasets
     if get(ENV, "YANCC_TEST_NETCDF", "0") == "1"

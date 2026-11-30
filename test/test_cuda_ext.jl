@@ -182,4 +182,19 @@ end
     @test isapprox(gpu.iterations, host.iterations; atol=3)
     @test gpu.heat_flux ≈ host.heat_flux rtol = 1e-6
 end
+
+@testset "batched scan of the electric field on the device" begin
+    d = golden("multigrid_dke")
+    op, cN = golden_dke_case(d, "a")
+    ops = [DKEOperator(op.field, op.pitchgrid, op.speedgrid, op.species, E) for E in op.Erho .* [-1.0, 0.0, 0.5, 1.0, 1.5]]
+    N = prod(Yancc.state_size(op))
+    X = reduce(hcat, [test_vector(N) .* k for k in 1:length(ops)])
+    @test Array(Yancc.apply!(CUDA.CuArray(similar(X)), Yancc.to_device(Val(:cuda), ops), CUDA.CuArray(X))) ≈
+          Yancc.apply!(similar(X), Yancc.to_device(Val(:cpu), ops), X) rtol = 1e-12
+    host = solve_dke_batch(ops; EparB=0.05, multigrid=(; coarse_N=cN), rtol=1e-8)
+    gpu = solve_dke_batch(ops; EparB=0.05, multigrid=(; coarse_N=cN), rtol=1e-8, device=:cuda)
+    @test all(isapprox(a.iterations, b.iterations; atol=5) for (a, b) in zip(gpu, host))
+    @test all(isapprox(a.heat_flux, b.heat_flux; rtol=1e-8) for (a, b) in zip(gpu, host))
+    @test all(isapprox(a.JparB, b.JparB; rtol=1e-8) for (a, b) in zip(gpu, host))
+end
 end

@@ -145,6 +145,34 @@ added (`benchmark/stellarator.jl`):
 The setup (line and plane factorisations, coarse matrix) runs on the host in both
 columns and dominates the GPU runs. `solve_dke_ambipolar` runs on the CPU.
 
+**Scans on a GPU.** `solve_dke_batch(ops; device=:cuda)` solves cases that differ in
+the radial electric field or the gradients (same surface, grids, densities and
+temperatures) together: they share one preconditioner, built for the middle of the
+range of `Erho`, and take the steps of a flexible GMRES at once, so the device works on
+the states of all of them in every operation. One solve leaves an A100 mostly idle and
+spends more on setting up its preconditioner than on iterating; a batch removes both
+costs.
+
+```julia
+ops = [DKEOperator(field, pitch, speed, species, E) for E in range(-2.5e3, 2.5e3; length=37)]
+sols = solve_dke_batch(ops; device=:cuda)        # groups=2: two preconditioners
+```
+
+A scan of `Erho` from -2.6 to 2.6 kV on NCSX, on one A100 (`benchmark/stellarator_batch.jl`;
+"one at a time" is `solve_dke(op; device=:cuda)` with a preconditioner for every case):
+
+| Case | Points | One at a time | Batch, one preconditioner | Batch, two |
+|---|---|---|---|---|
+| one species, 61 × 15 × 31 × 6 | 16 | 106 s | 14 s (18 to 43 iterations) | 16 s (17 to 24) |
+| | 37 | 244 s | 22 s (17 to 41) | 22 s (17 to 25) |
+| two species, 62 × 16 × 30 × 6 | 16 | 176 s | 30 s (20 to 48) | 29 s (20 to 25) |
+| | 37 | 407 s | 48 s (19 to 45) | 41 s (20 to 25) |
+
+The fluxes agree with the single solves to the tolerance of the iteration (10⁻⁵). The
+cases furthest from the one the preconditioner was built for take about twice the
+iterations; `groups` trades that against more setups. Cases of different density or
+temperature need a preconditioner each and are not batched.
+
 **Legendre moments as the coarse correction (experimental).** The coarse space of
 `solve_dke_tokamak`, the first Legendre moments in pitch angle at every point of the
 surface, speed and species, solved by a sparse LU, can replace the fluid solve:
