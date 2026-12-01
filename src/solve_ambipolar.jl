@@ -39,16 +39,25 @@ Keywords:
 - `rtol`: tolerance of the linear solves at the roots (default `1e-2 ftol`);
   `m`, `k` (default `10 num_roots`), `maxiter`, `multigrid`, `entropy_norm` as in
   [`solve_dke`](@ref).
+- `scan = 0`: with `scan = n > 1`, search by batches instead: the current is evaluated
+  at `n` fields across the bounds at once ([`solve_dke_batch`](@ref)), and every
+  interval where it changes sign is narrowed by further batches of `n` until the
+  current is below `ftol`. This is the search to use on a GPU (`device = :cuda`),
+  where a batch costs little more than one solve. It finds the roots that the first
+  scan separates: two roots between neighbouring points of it are missed. `groups`
+  preconditioners are built for the first scan (default 2) and one for each root.
+  `reuse_preconditioner`, `adaptive_rtol`, `Erho0`, `m` and `k` do not apply.
 - all other keywords are passed to [`DKEOperator`](@ref).
 
-Returns `(Erho, solutions, info)`: the roots found, in the order found, the solution
-at each, and `info = (; residual, steps, nmv, scale, nmv_total, evaluations)`.
+Returns `(Erho, solutions, info)`: the roots found, in the order found (in increasing
+order with `scan`), the solution at each, and
+`info = (; residual, steps, nmv, scale, nmv_total, evaluations)`.
 """
 function solve_dke_ambipolar(field::Field, pitchgrid::UniformPitchAngleGrid, speedgrid::MaxwellSpeedGrid,
     species::AbstractVector{<:LocalMaxwellian}, num_roots::Integer; bounds=nothing, Erho0=nothing, EparB::Real=0.0,
     reuse_preconditioner::Bool=false, scale=:auto, adaptive_rtol::Bool=true, root=(;), multigrid=(;),
     rtol=nothing, m::Integer=150, k::Integer=10 * num_roots, maxiter::Integer=10, entropy_norm::Bool=true,
-    verbose::Bool=false, operator...)
+    verbose::Bool=false, scan::Integer=0, device::Symbol=:cpu, groups::Integer=2, restart::Integer=150, operator...)
 
     ftol = get(root, :ftol, 1e-4)
     rtol = something(rtol, 1e-2 * ftol)
@@ -57,6 +66,14 @@ function solve_dke_ambipolar(field::Field, pitchgrid::UniformPitchAngleGrid, spe
         bounds = (-AMBIPOLAR_ESTAR_BOUND * Escale, AMBIPOLAR_ESTAR_BOUND * Escale)
     end
     lower, upper = Float64.(bounds)
+    lower < upper || throw(ArgumentError("bounds must be increasing"))
+    if scan != 0
+        scan > 1 || throw(ArgumentError("scan must be at least 2 points"))
+        return _ambipolar_scan(field, pitchgrid, speedgrid, species, num_roots, (lower, upper); EparB, scale, scan, device, groups,
+            ftol, xatol=get(root, :xatol, 0.0), xrtol=get(root, :xrtol, 1e-6), rounds=get(root, :maxiter, 20), rtol, restart,
+            maxiter=restart * maxiter, multigrid, entropy_norm, verbose, operator)
+    end
+    device == :cpu || throw(ArgumentError("device = :$device needs the batched search: set scan"))
     starts = Erho0 === nothing ? [(lower + upper) / 2] : Float64.(collect(Erho0))
     all(x -> lower <= x <= upper, starts) || throw(ArgumentError("Erho0 must be within bounds"))
 
@@ -128,4 +145,70 @@ function solve_dke_ambipolar(field::Field, pitchgrid::UniformPitchAngleGrid, spe
     found = isfinite.(roots)
     return roots[found], solutions, (; residual=info.residual[found], steps=info.steps[found], nmv=diff(vcat(0, nmv_at_root)),
         scale=st.scale[], nmv_total=st.nmv[], evaluations=info.evaluations)
+end
+
+# Search by batches: a scan of the bounds, then every interval with a sign change is
+# narrowed by batches that hold the secant estimate of the root and points spread over
+# the interval. Each root keeps one preconditioner, built for the middle of its interval.
+function _ambipolar_scan(field, pitchgrid, speedgrid, species, num_roots::Integer, (lower, upper); EparB, scale, scan, device, groups,
+    ftol, xatol, xrtol, rounds, rtol, restart, maxiter, multigrid, entropy_norm, verbose, operator)
+    p1 = get(operator, :p1, DEFAULT_P1)
+    stencils = (; p1, p1_theta=get(operator, :p1_theta, p1), p1_zeta=get(operator, :p1_zeta, p1), p1_alpha=get(operator, :p1_alpha, p1))
+    op0 = DKEOperator(field, pitchgrid, speedgrid, species, (lower + upper) / 2; operator...)
+    charges = [sp.species.charge for sp in op0.species]
+    dev = _pick_device(device)
+    count = (; evaluations=Ref(0), iterations=Ref(0))
+    function evaluate(Es, tol; kw...)
+        ops = [_with_erho(op0, E, stencils) for E in Es]
+        sols, status = _solve_dke_batch(ops; EparB, device, rtol=tol, restart, maxiter, multigrid, entropy_norm, kw...)
+        all(==(:converged), status) || @warn "solve_dke_ambipolar: a solve of the scan did not converge" Erho = Es[findall(!=(:converged), status)]
+        count.evaluations[] += length(Es)
+        count.iterations[] += sum(sol.iterations for sol in sols)
+        return sols
+    end
+
+    # the signs are all the first scan is for
+    Es = collect(range(lower, upper; length=scan))
+    sols = evaluate(Es, max(rtol, AMBIPOLAR_RTOL_MAX); groups)
+    if scale === :auto
+        middle = argmin(abs.(Es .- (lower + upper) / 2))
+        scale = sum(abs, charges .* sols[middle].particle_flux)
+    else
+        scale > 0 || throw(ArgumentError("scale must be positive"))
+    end
+    f = [sol.J_rho / scale for sol in sols]
+    verbose && println("  scan: Erho = ", Es, " V, current / scale = ", f)
+    brackets = [(Es[i], Es[i+1], f[i], f[i+1]) for i in 1:(scan-1) if f[i] == 0 || f[i] * f[i+1] < 0]
+    f[end] == 0 && push!(brackets, (Es[end-1], Es[end], f[end-1], f[end]))
+    length(brackets) > num_roots && (brackets = brackets[1:num_roots])
+
+    roots, solutions, residuals, steps, used = Float64[], DKESolution{Float64}[], Float64[], Int[], Int[]
+    for (a, b, fa, fb) in brackets
+        before = count.iterations[]
+        P = to_device(dev, dke_preconditioner(_with_erho(op0, (a + b) / 2, stencils); multigrid...))
+        found = false
+        for round in 1:rounds
+            secant = fa == fb ? (a + b) / 2 : clamp(a - fa * (b - a) / (fb - fa), a, b)
+            points = collect(range(a, b; length=scan + 1))[2:(end-1)]
+            points = sort(unique(vcat(secant, points)))
+            psols = evaluate(points, rtol; preconditioner=P)
+            pf = [sol.J_rho / scale for sol in psols]
+            verbose && println("  root in [", a, ", ", b, "] V, round ", round, ": smallest current / scale = ", minimum(abs, pf))
+            best = argmin(abs.(pf))
+            width = b - a
+            # the narrowest interval that still holds the sign change
+            allE, allf = vcat(a, points, b), vcat(fa, pf, fb)
+            i = findfirst(j -> allf[j] == 0 || allf[j] * allf[j+1] < 0, 1:(length(allE)-1))
+            i === nothing || ((a, b, fa, fb) = (allE[i], allE[i+1], allf[i], allf[i+1]))
+            if abs(pf[best]) <= ftol || i === nothing || b - a <= xatol + xrtol * max(abs(a), abs(b)) || b - a >= width
+                push!(roots, points[best]); push!(solutions, psols[best]); push!(residuals, pf[best]); push!(steps, round)
+                found = abs(pf[best]) <= ftol
+                break
+            end
+        end
+        found || @warn "solve_dke_ambipolar: the current at a root is above ftol" Erho = last(roots) current = last(residuals)
+        push!(used, count.iterations[] - before)
+        _free!(P)
+    end
+    return roots, solutions, (; residual=residuals, steps, nmv=used, scale, nmv_total=count.iterations[], evaluations=count.evaluations[])
 end

@@ -55,7 +55,7 @@ function Trajectories(field::Field, pitchgrid::UniformPitchAngleGrid, speedgrid:
     p1_theta::AbstractString=p1, p1_zeta::AbstractString=p1, p1_alpha::AbstractString=p1) where {T}
 
     na, nt, nz, nx, ns = pitchgrid.nalpha, field.ntheta, field.nzeta, speedgrid.nx, length(species)
-    half(p) = length(FD_COEFFS_1[p]) ÷ 2
+    half(p) = length(fd_coefficients_1(p)) ÷ 2
     @assert nt > half(p1_theta) "ntheta must exceed $(half(p1_theta)) for stencil $p1_theta"
     @assert na > half(p1_alpha) "nalpha must exceed $(half(p1_alpha)) for stencil $p1_alpha"
     @assert nz == 1 || nz > half(p1_zeta) "nzeta must be 1 or exceed $(half(p1_zeta)) for stencil $p1_zeta"

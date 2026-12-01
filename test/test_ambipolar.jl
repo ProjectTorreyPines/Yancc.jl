@@ -63,3 +63,36 @@ end
         @test sol.heat_flux ≈ direct.heat_flux rtol = 1e-3
     end
 end
+
+@testset "ambipolar electric field by batches $tag" for tag in ("a", "b")
+    d = golden("ambipolar")
+    field = golden_field(d)
+    sp = golden_species(d, tag * "_")
+    grids = (UniformPitchAngleGrid(15), MaxwellSpeedGrid(3))
+    ref, _, rinfo = solve_dke_ambipolar(field, grids..., sp, 3; multigrid=(; coarse_N=750))
+    Erho, sols, info = solve_dke_ambipolar(field, grids..., sp, 3; multigrid=(; coarse_N=750), scan=9)
+    @test issorted(Erho)
+    @test length(Erho) == length(ref) == length(sols)
+    @test Erho ≈ sort(ref) rtol = 2e-3
+    @test info.scale ≈ rinfo.scale rtol = 1e-2
+    @test all(abs.(info.residual) .< 1e-4)
+    @test info.evaluations <= 9 + sum(info.steps) * 9
+    charges = [s.species.charge for s in sp]
+    @test all(abs(sum(charges .* sol.particle_flux)) < 1e-4 * info.scale for sol in sols)
+    # at most the number of roots asked for, and none where the current keeps its sign
+    one, _, _ = solve_dke_ambipolar(field, grids..., sp, 1; multigrid=(; coarse_N=750), scan=9)
+    @test length(one) == min(1, length(Erho))
+    isempty(Erho) || @test one[1] ≈ Erho[1] rtol = 1e-6
+    lo = isempty(Erho) ? 0.0 : maximum(Erho)
+    none, nosols, _ = solve_dke_ambipolar(field, grids..., sp, 3; multigrid=(; coarse_N=750), scan=3,
+        bounds=(lo + 1.0e3, lo + 1.2e3), scale=info.scale)
+    @test isempty(none) && isempty(nosols)
+end
+
+@testset "ambipolar options" begin
+    d = golden("ambipolar")
+    args = (golden_field(d), UniformPitchAngleGrid(15), MaxwellSpeedGrid(3), golden_species(d, "a_"), 1)
+    @test_throws ArgumentError solve_dke_ambipolar(args...; scan=1)
+    @test_throws ArgumentError solve_dke_ambipolar(args...; device=:cuda)
+    @test_throws ArgumentError solve_dke_ambipolar(args...; bounds=(1.0, -1.0), scan=5)
+end

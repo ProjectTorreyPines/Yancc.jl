@@ -44,6 +44,15 @@
             @test maximum(abs.(Yancc.fdbwd_matrix(p, n, h, :periodic) * sin.(t) .- cos.(t))) < 5 * h^order
         end
         @test maximum(abs.(Yancc.fd2_matrix(4, n, h, :periodic) * sin.(t) .+ sin.(t))) < h^4
+        # centred stencil with a fraction of the upwind one
+        @test Yancc.fd_coefficients_1("4z+1.0d") ≈ Yancc.FD_COEFFS_1["4d"]
+        @test Yancc.fd_coefficients_1("4z+0d")[3:7] ≈ Yancc.FD_COEFFS_1["4z"]
+        @test Yancc.fdfwd_matrix("4z+0.25d", n, h, :periodic) ≈
+              0.75 .* Yancc.fdfwd_matrix("4z", n, h, :periodic) .+ 0.25 .* Yancc.fdfwd_matrix("4d", n, h, :periodic)
+        @test maximum(abs.(Yancc.fdbwd_matrix("4z+0.25d", n, h, :periodic) * sin.(t) .- cos.(t))) < 5 * h^4
+        @test maximum(abs.(Yancc.fdfwd_matrix("2z+0.5d", n, h, :periodic) * sin.(t) .- cos.(t))) < 5 * h^2
+        @test_throws ArgumentError Yancc.fd_coefficients_1("4z+1.5d")
+        @test_throws ArgumentError Yancc.fd_coefficients_1("4q")
     end
 end
 

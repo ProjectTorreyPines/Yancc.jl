@@ -1,7 +1,7 @@
 # Restarted GMRES with right preconditioning for a batch of systems, iterated together.
 
 """
-    gmres_batched!(X, A!, B, M!; rtol=1e-8, restart=60, maxiter=300)
+    gmres_batched!(X, A!, B, M!; rtol=1e-8, restart=60, maxiter=300, flexible=false)
 
 [`gmres!`](@ref) for the systems `A_k x_k = b_k` whose unknowns and right hand sides
 are the columns of `X` and `B`. `A!(Y, V)` and `M!(Z, V)` act on all columns at once
@@ -12,6 +12,11 @@ All systems take their Arnoldi steps together. One that has converged, or used i
 so the steps of the others do not change it. The small Hessenberg problems are kept on
 the host, one per system.
 
+`flexible = true` keeps the preconditioned basis as well (twice the memory) and builds
+the update from it, instead of applying `M!` once more to the combination of the
+basis; it is needed when `M!` is not accurate enough for that product to reproduce the
+update (see [`solve_dke`](@ref)).
+
 Returns `(X, iterations, relative_residuals, status)`, the last three with one entry
 per system; `status` is `:converged`, `:stagnated` or `:maxiter` as for `gmres!`, or
 `:failed` for a system whose iteration met a number that is not finite (a failed
@@ -19,11 +24,12 @@ factorization in `M!`, say). Such a system is stopped at once, its column of `X`
 meaningful, and the other systems are not affected.
 """
 function gmres_batched!(X::AbstractMatrix{T}, A!, B::AbstractMatrix{T}, M!;
-    rtol::Real=1e-8, restart::Integer=60, maxiter::Integer=300) where {T<:AbstractFloat}
+    rtol::Real=1e-8, restart::Integer=60, maxiter::Integer=300, flexible::Bool=false) where {T<:AbstractFloat}
 
     n, nb = size(B)
     m = min(restart, maxiter)
     V = similar(B, n, min(m, 12) + 1, nb)   # Krylov bases [:, vector, system], grown as needed
+    ZB = flexible ? similar(B, n, size(V, 2) - 1, nb) : nothing   # preconditioned basis
     H = zeros(T, m + 1, m, nb)
     cs, sn, g = zeros(T, m, nb), zeros(T, m, nb), zeros(T, m + 1, nb)
     coefficients = similar(B, m, 1, nb)
@@ -70,9 +76,16 @@ function gmres_batched!(X::AbstractMatrix{T}, A!, B::AbstractMatrix{T}, M!;
                 view(grown, :, 1:size(V, 2), :) .= V
                 _free!(V)
                 V = grown
+                if flexible
+                    grownz = similar(ZB, n, size(V, 2) - 1, nb)
+                    view(grownz, :, 1:size(ZB, 2), :) .= ZB
+                    _free!(ZB)
+                    ZB = grownz
+                end
             end
             Vj .= view(V, :, j, :)
             M!(Z, Vj)
+            flexible && (view(ZB, :, j, :) .= Z)
             A!(W, Z)
             # classical Gram-Schmidt, applied twice
             basis = view(V, :, 1:j, :)
@@ -126,9 +139,14 @@ function gmres_batched!(X::AbstractMatrix{T}, A!, B::AbstractMatrix{T}, M!;
             s = steps[k]
             s > 0 && status[k] != :failed && (y[1:s, 1, k] .= UpperTriangular(view(H, 1:s, 1:s, k)) \ view(g, 1:s, k))
         end
-        _batched_gemm!('N', 'N', one(T), view(V, :, 1:last, :), _like(B, y), zero(T), W3)
-        M!(Z, W)
-        X .+= Z
+        if flexible
+            _batched_gemm!('N', 'N', one(T), view(ZB, :, 1:last, :), _like(B, y), zero(T), W3)
+            X .+= W
+        else
+            _batched_gemm!('N', 'N', one(T), view(V, :, 1:last, :), _like(B, y), zero(T), W3)
+            M!(Z, W)
+            X .+= Z
+        end
         A!(R, X)
         R .= B .- R
         previous = beta
@@ -149,6 +167,7 @@ function gmres_batched!(X::AbstractMatrix{T}, A!, B::AbstractMatrix{T}, M!;
         end
     end
     residuals = [bnorm[k] == 0 ? 0.0 : status[k] == :failed ? NaN : Float64(beta[k] / bnorm[k]) for k in 1:nb]
-    foreach(_free!, (V, W, Z, R, Vj, coefficients))   # the Krylov basis is the largest of them
+    foreach(_free!, (V, W, Z, R, Vj, coefficients))
+    flexible && _free!(ZB)   # the Krylov basis is the largest of them
     return (X, iterations, residuals, status)
 end

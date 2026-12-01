@@ -145,6 +145,84 @@ added (`benchmark/stellarator.jl`):
 The setup (line and plane factorisations, coarse matrix) runs on the host in both
 columns and dominates the GPU runs. `solve_dke_ambipolar` runs on the CPU.
 
+**Scans on a GPU.** `solve_dke_batch(ops; device=:cuda)` solves cases that differ in
+the radial electric field or the gradients (same surface, grids, densities and
+temperatures) together: they share one preconditioner, built for the middle of the
+range of `Erho`, and take the steps of a flexible GMRES at once, so the device works on
+the states of all of them in every operation. One solve leaves an A100 mostly idle and
+spends more on setting up its preconditioner than on iterating; a batch removes both
+costs.
+
+```julia
+ops = [DKEOperator(field, pitch, speed, species, E) for E in range(-2.5e3, 2.5e3; length=37)]
+sols = solve_dke_batch(ops; device=:cuda)        # groups=2: two preconditioners
+```
+
+A scan of `Erho` from -2.6 to 2.6 kV on NCSX, on one A100 (`benchmark/stellarator_batch.jl`;
+"one at a time" is `solve_dke(op; device=:cuda)` with a preconditioner for every case):
+
+| Case | Points | One at a time | Batch, one preconditioner | Batch, two |
+|---|---|---|---|---|
+| one species, 61 × 15 × 31 × 6 | 16 | 106 s | 14 s (18 to 43 iterations) | 16 s (17 to 24) |
+| | 37 | 244 s | 22 s (17 to 41) | 22 s (17 to 25) |
+| two species, 62 × 16 × 30 × 6 | 16 | 176 s | 30 s (20 to 48) | 29 s (20 to 25) |
+| | 37 | 407 s | 48 s (19 to 45) | 41 s (20 to 25) |
+
+The fluxes agree with the single solves to the tolerance of the iteration (10⁻⁵). The
+cases furthest from the one the preconditioner was built for take about twice the
+iterations; `groups` trades that against more setups. Cases of different density or
+temperature need a preconditioner each and are not batched.
+
+**Ambipolar electric field by batches.** `solve_dke_ambipolar(...; scan=8, device=:cuda)`
+replaces the Newton type search by batches: the radial current is evaluated at eight
+fields across the bounds at once, and every interval where it changes sign is narrowed
+by further batches (the secant estimate of the root and points spread over the
+interval) until the current is below `ftol`. NCSX at ρ = 0.5, bounds of ±2.6 kV,
+`ftol = 1e-4` (`benchmark/stellarator_ambipolar.jl`):
+
+| Case | Newton search, 32 threads | Batches of 8, A100 | Batches of 16 | Root |
+|---|---|---|---|---|
+| one species, 61 × 15 × 31 × 6 | 354 s (230 s with `reuse_preconditioner`) | 25 s | 30 s | -1012.7 V in both |
+| two species, 62 × 16 × 30 × 6 | 649 s | 44 s | 58 s | -967.0 V in both |
+
+The roots of the two searches agree to 0.1 V. The batched search finds the roots that
+its first scan separates: two roots between neighbouring points of the scan are missed,
+which a larger `scan` guards against at little cost.
+
+**Centred differences in the angles.** The centred stencil `"4z"` is more accurate than
+the upwind `"4d"` on the same grid, and the gain comes from the two angles on the
+surface, not from the pitch angle. The multigrid solver does not converge with it: it
+relies on the damping of grid scale oscillations that upwinding provides. A centred
+stencil with a fraction of the upwind one blended in, `"4z+0.25d"` (a quarter) or
+`"4z+0.1d"`, keeps enough of that damping for the preconditioner of the upwind
+operator, and most of the accuracy:
+
+```julia
+op = DKEOperator(field, pitch, speed, species, Erho; p1_theta="4z+0.1d", p1_zeta="4z+0.1d")
+sol = solve_dke(op)
+```
+
+NCSX at ρ = 0.5 and ν* ≈ 0.05, `rtol = 1e-7`: ion particle flux in 10¹⁹ m⁻³ s⁻¹ and
+operator applications (in brackets):
+
+| Grid (α × θ × ζ) | `"4d"` | `"4z+0.25d"` | `"4z+0.1d"` |
+|---|---|---|---|
+| one species, 61 × 15 × 31 | 1.821 (30) | 1.575 (39) | 1.503 (69) |
+| 81 × 19 × 39 | 1.496 (37) | 1.411 (50) | 1.383 (74) |
+| 101 × 25 × 49 | 1.382 (50) | 1.353 (73) | 1.344 (99) |
+| 141 × 35 × 69 | 1.342 (92) | | |
+| two species, 61 × 15 × 31 | 4.345 (35) | 4.122 (41) | 4.060 (74) |
+| 81 × 19 × 39 | 4.029 (42) | 3.965 (53) | 3.944 (79) |
+| 101 × 25 × 49 | 3.929 (58) | 3.913 (80) | 3.907 (110) |
+
+The blend reaches on one grid what the upwind stencil reaches on the next finer one or
+beyond, for 1.3 to 2 times the applications: with `"4z+0.1d"` the one-species flux at
+101 × 25 × 49 (160 s) is that of `"4d"` at 141 × 35 × 69 (490 s with setup). The
+error falls in proportion to the upwind fraction and the applications grow as it
+falls; with no upwinding at all the iteration fails. At ν* ≈ 5 × 10⁻⁴ the blend
+converges as well (135 applications against 97), but there the fluxes are not
+converged on these grids with any stencil. The defaults are unchanged (`"4d"`).
+
 **Legendre moments as the coarse correction (experimental).** The coarse space of
 `solve_dke_tokamak`, the first Legendre moments in pitch angle at every point of the
 surface, speed and species, solved by a sparse LU, can replace the fluid solve:
