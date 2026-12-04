@@ -189,13 +189,13 @@ The roots of the two searches agree to 0.1 V. The batched search finds the roots
 its first scan separates: two roots between neighbouring points of the scan are missed,
 which a larger `scan` guards against at little cost.
 
-**Centred differences in the angles.** The centred stencil `"4z"` is more accurate than
-the upwind `"4d"` on the same grid, and the gain comes from the two angles on the
-surface, not from the pitch angle. The multigrid solver does not converge with it: it
-relies on the damping of grid scale oscillations that upwinding provides. A centred
-stencil with a fraction of the upwind one blended in, `"4z+0.25d"` (a quarter) or
-`"4z+0.1d"`, keeps enough of that damping for the preconditioner of the upwind
-operator, and most of the accuracy:
+**Centred differences in the angles (optional).** The centred stencil `"4z"` is more
+accurate than the upwind `"4d"` on the same grid, and the gain comes from the two angles
+on the surface, not from the pitch angle. The multigrid solver does not converge with
+it: it relies on the damping of grid scale oscillations that upwinding provides. A
+centred stencil with a fraction of the upwind one blended in, `"4z+0.25d"` (a quarter)
+or `"4z+0.1d"`, keeps enough of that damping for the preconditioner of the upwind
+operator and part of the accuracy, at the price of more iterations:
 
 ```julia
 op = DKEOperator(field, pitch, speed, species, Erho; p1_theta="4z+0.1d", p1_zeta="4z+0.1d")
@@ -215,13 +215,26 @@ operator applications (in brackets):
 | 81 × 19 × 39 | 4.029 (42) | 3.965 (53) | 3.944 (79) |
 | 101 × 25 × 49 | 3.929 (58) | 3.913 (80) | 3.907 (110) |
 
-The blend reaches on one grid what the upwind stencil reaches on the next finer one or
-beyond, for 1.3 to 2 times the applications: with `"4z+0.1d"` the one-species flux at
-101 × 25 × 49 (160 s) is that of `"4d"` at 141 × 35 × 69 (490 s with setup). The
-error falls in proportion to the upwind fraction and the applications grow as it
-falls; with no upwinding at all the iteration fails. At ν* ≈ 5 × 10⁻⁴ the blend
-converges as well (135 applications against 97), but there the fluxes are not
-converged on these grids with any stencil. The defaults are unchanged (`"4d"`).
+On one grid the blend is closer to the converged flux than the upwind stencil, by about
+what one refinement of the grid (1.3 to 1.5 times the points in each angle) gives, and
+it takes 1.3 to 2 times the applications. It is the same fourth order: only the size
+of the error changes, and the fluxes above are not converged on the finest grid with
+any of the stencils. Counted as applications times grid points for the same flux, the
+saving over the upwind stencil on the finer grid is at most a factor of 2 to 3 (the
+`"4z+0.1d"` rows at 101 × 25 × 49 against `"4d"` at 141 × 35 × 69), and often there is
+none; what remains in every case is the memory of the smaller grid, about a third.
+
+The blend does not pay everywhere. The error falls in proportion to the upwind fraction
+and the applications grow as it falls; with no upwinding at all the iteration fails.
+The cost of `"4z+0.1d"` rises on fine grids at low collisionality, where the upwind
+levels of the preconditioner match the operator less well: with the density divided by
+ten (ν* ≈ 5 × 10⁻³), 335 applications against 121 at 141 × 35 × 69 and 1273 against 209
+at 181 × 45 × 89 (these two from the Python code with the same stencils, which
+reproduces the table above). `"4z+0.25d"` is the safer fraction. From the plateau
+regime upwards the upwind stencil is already accurate and the blend gains nothing, and
+with a radial electric field the gain is smaller. A preconditioner that converges with
+centred stencils would be the real improvement; multigrid levels built with them
+diverge. The defaults are unchanged (`"4d"`).
 
 **Legendre moments as the coarse correction (experimental).** The coarse space of
 `solve_dke_tokamak`, the first Legendre moments in pitch angle at every point of the
