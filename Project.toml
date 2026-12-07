@@ -1,7 +1,7 @@
 name = "Yancc"
 uuid = "e33992e4-cc39-4722-8100-d5327085430f"
 version = "0.2.2"
-authors = ["Tom Neiser <neisert@fusion.gat.com>"]
+authors = ["Tom Neiser <neisert@fusion.gat.com>", "Rory Conlin <mail@fouriest.net>"]
 
 [deps]
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
